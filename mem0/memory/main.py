@@ -10,7 +10,7 @@ import uuid
 import warnings
 from copy import deepcopy
 from datetime import date, datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import ValidationError
 
@@ -22,8 +22,9 @@ from mem0.configs.prompts import (
     PROCEDURAL_MEMORY_SYSTEM_PROMPT,
     generate_additive_extraction_prompt,
 )
-from mem0.exceptions import LLMError, VectorStoreError
+from mem0.exceptions import LLMError
 from mem0.exceptions import ValidationError as Mem0ValidationError
+from mem0.exceptions import VectorStoreError
 from mem0.memory.base import MemoryBase
 from mem0.memory.notices import (
     PERFORMANCE_SLOW_QUERY_THRESHOLD_SECONDS,
@@ -51,6 +52,15 @@ from mem0.memory.notices import (
 from mem0.memory.setup import mem0_dir, setup_config
 from mem0.memory.storage import SQLiteManager
 from mem0.memory.telemetry import MEM0_TELEMETRY, capture_event
+from mem0.memory.transactions import (
+    JOURNAL_APPLIED,
+    MemoryTransactionHandle,
+    MemoryTransactionResult,
+    PlannedItem,
+    TransactionCoordinator,
+    TransactionOutcome,
+    TransactionPlan,
+)
 from mem0.memory.utils import (
     extract_json,
     parse_messages,
@@ -498,6 +508,10 @@ class Memory(MemoryBase):
         )
         self.llm = LlmFactory.create(self.config.llm.provider, self.config.llm.config)
         self.db = SQLiteManager(self.config.history_db_path)
+        # Journal-first recoverable write coordinator (mem0 #7982). It falls
+        # back to the classic direct write sequence when ``self.db`` is a
+        # test double rather than a real SQLiteManager.
+        self.tx_coordinator = TransactionCoordinator(self.db, self.vector_store)
         self.collection_name = self.config.vector_store.config.collection_name
         self.api_version = self.config.version
         self.custom_instructions = self.config.custom_instructions
@@ -550,6 +564,47 @@ class Memory(MemoryBase):
             )
 
         capture_event("mem0.init", self, {"sync_type": "sync"})
+        self._recover_transactions_on_startup()
+
+    def _recover_transactions_on_startup(self) -> None:
+        """Best-effort sweep of PENDING journal rows left by a crashed process.
+
+        Never raises: recovery is an enhancement of the write path, and a
+        broken journal/vector backend must not prevent constructing Memory.
+        """
+        try:
+            if not self.tx_coordinator.durable:
+                return
+            outcomes = self.tx_coordinator.recover_pending(pending_timeout=0.0)
+            if outcomes:
+                logger.info("Startup transaction recovery processed %d journal row(s): %s", len(outcomes), outcomes)
+        except Exception as e:
+            logger.debug(f"Startup transaction recovery skipped: {e}")
+
+    def _uncommitted_memory_ids(self) -> set:
+        """Memory ids whose journal txn has not reached APPLIED (visibility gate)."""
+        try:
+            if isinstance(self.db, SQLiteManager) and getattr(self.db, "connection", None) is not None:
+                return set(self.db.get_uncommitted_memory_ids())
+        except Exception as e:
+            logger.debug(f"Transaction visibility filter unavailable, failing open: {e}")
+        return set()
+
+    def _filter_committed_vector_rows(self, rows):
+        hidden = self._uncommitted_memory_ids()
+        if not hidden:
+            return rows
+        return [row for row in rows if getattr(row, "id", None) not in hidden]
+
+    def _tx(self) -> TransactionCoordinator:
+        """Return the transaction coordinator bound to the current stores.
+
+        Tests and ``reset()`` may replace ``self.db``/``self.vector_store``
+        after construction; re-binding here keeps the journal on the live
+        backing stores instead of stale constructor references.
+        """
+        self.tx_coordinator.bind(self.db, self.vector_store)
+        return self.tx_coordinator
 
     @property
     def project(self):
@@ -770,6 +825,8 @@ class Memory(MemoryBase):
         infer: bool = True,
         memory_type: Optional[str] = None,
         prompt: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        transactional: bool = False,
     ):
         """
         Create a new memory.
@@ -814,6 +871,24 @@ class Memory(MemoryBase):
             LLMError: If LLM operations fail.
             DatabaseError: If database operations fail.
         """
+        # Opt-in recoverable transactional path. The default call (no
+        # idempotency_key / transactional flag) keeps the classic pipeline and
+        # its {"results": [...]} return shape exactly.
+        if idempotency_key is not None or transactional:
+            return self.add_transaction(
+                messages,
+                idempotency_key=idempotency_key,
+                user_id=user_id,
+                agent_id=agent_id,
+                run_id=run_id,
+                metadata=metadata,
+                timestamp=timestamp,
+                expiration_date=expiration_date,
+                infer=infer,
+                memory_type=memory_type,
+                prompt=prompt,
+            )
+
         if timestamp is not None:
             raise ValueError(get_temporal_feature_error_message("sync", "add", "timestamp"))
 
@@ -916,135 +991,22 @@ class Memory(MemoryBase):
             return returned_memories
 
         # === V3 PHASED BATCH PIPELINE ===
-
-        # Phase 0: Context gathering
-        session_scope = _build_session_scope(filters)
-        last_messages = self.db.get_last_messages(session_scope, limit=10)
-        parsed_messages = parse_messages(messages)
-
-        # Phase 1: Existing memory retrieval
-        search_filters = {k: v for k, v in filters.items() if k in ("user_id", "agent_id", "run_id") and v}
-        query_embedding = self.embedding_model.embed(parsed_messages, "search")
-        existing_results = self.vector_store.search(
-            query=parsed_messages,
-            vectors=query_embedding,
-            top_k=10,
-            filters=search_filters,
+        records, session_scope, search_filters = self._extract_v3_records(
+            messages=messages, metadata=metadata, filters=filters, prompt=prompt
         )
-
-        # Map UUIDs to integers (anti-hallucination)
-        existing_memories = []
-        uuid_mapping = {}
-        for idx, mem in enumerate(existing_results):
-            uuid_mapping[str(idx)] = mem.id
-            existing_memories.append({"id": str(idx), "text": mem.payload.get("data", "")})
-
-        # Phase 2: LLM extraction (single call)
-        is_agent_scoped = bool(filters.get("agent_id")) and not filters.get("user_id")
-        system_prompt = ADDITIVE_EXTRACTION_PROMPT
-        if is_agent_scoped:
-            system_prompt += AGENT_CONTEXT_SUFFIX
-
-        custom_instr = prompt or self.custom_instructions
-
-        user_prompt = generate_additive_extraction_prompt(
-            existing_memories=existing_memories,
-            new_messages=parsed_messages,
-            last_k_messages=last_messages,
-            custom_instructions=custom_instr,
-        )
-
-        try:
-            response = self.llm.generate_response(
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                response_format={"type": "json_object"},
-            )
-        except Exception as e:
-            # Re-raise so callers can implement provider fallback / retry.
-            # The original silent ``return []`` made upstream callers unable to
-            # distinguish "LLM unavailable" (429/5xx/timeout) from "LLM
-            # extracted no facts" -- both surfaced as an empty list.
-            logger.error(f"LLM extraction failed: {e}")
-            raise LLMError(f"LLM extraction failed: {e}") from e
-
-        # Parse response
-        try:
-            response = remove_code_blocks(response)
-            if not response or not response.strip():
-                extracted_memories = []
-            else:
-                try:
-                    extracted_memories = json.loads(response, strict=False).get("memory", [])
-                except json.JSONDecodeError:
-                    extracted_json = extract_json(response)
-                    extracted_memories = json.loads(extracted_json, strict=False).get("memory", [])
-        except Exception as e:
-            logger.error(f"Error parsing extraction response: {e}")
-            extracted_memories = []
-
-        if not extracted_memories:
-            # Save messages even if nothing extracted
-            self.db.save_messages(messages, session_scope)
-            return []
-
-        # Phase 3: Batch embed all extracted memory texts
-        mem_texts = [m.get("text", "") for m in extracted_memories if m.get("text")]
-        try:
-            mem_embeddings_list = self.embedding_model.embed_batch(mem_texts, "add")
-            embed_map = dict(zip(mem_texts, mem_embeddings_list))
-        except Exception:
-            # Fallback: embed individually
-            embed_map = {}
-            for text in mem_texts:
-                try:
-                    embed_map[text] = self.embedding_model.embed(text, "add")
-                except Exception as e:
-                    logger.warning(f"Failed to embed memory text: {e}")
-
-        # Phase 4: Per-memory CPU processing + Phase 5: Hash dedup
-        # Build set of existing hashes for dedup
-        existing_hashes = set()
-        for mem in existing_results:
-            h = mem.payload.get("hash") if hasattr(mem, "payload") and mem.payload else None
-            if h:
-                existing_hashes.add(h)
-
-        records = []  # (memory_id, text, embedding, payload)
-        seen_hashes = set()  # dedup within the current batch
-        for mem in extracted_memories:
-            text = mem.get("text")
-            if not text or text not in embed_map:
-                continue
-
-            mem_hash = hashlib.md5(text.encode()).hexdigest()
-            if mem_hash in existing_hashes or mem_hash in seen_hashes:
-                logger.debug(f"Skipping duplicate memory (hash match): {text[:50]}")
-                continue
-            seen_hashes.add(mem_hash)
-
-            text_lemmatized = lemmatize_for_bm25(text)
-
-            memory_id = str(uuid.uuid4())
-            mem_metadata = deepcopy(metadata)
-            mem_metadata["data"] = text
-            mem_metadata["text_lemmatized"] = text_lemmatized
-            mem_metadata["hash"] = mem_hash
-            if "created_at" not in mem_metadata:
-                mem_metadata["created_at"] = datetime.now(timezone.utc).isoformat()
-            mem_metadata["updated_at"] = mem_metadata["created_at"]
-            if mem.get("attributed_to"):
-                mem_metadata["attributed_to"] = mem["attributed_to"]
-
-            records.append((memory_id, text, embed_map[text], mem_metadata))
 
         if not records:
+            # Save messages even if nothing extracted / everything deduped.
             self.db.save_messages(messages, session_scope)
             return []
 
-        # Phase 6: Batch persist
+        # Phase 6: Batch persist + history.
+        #
+        # The classic add() path keeps its original batch sequence for full
+        # backward compatibility (same calls, same partial-failure semantics).
+        # The recoverable journal-first transaction for the V3 extraction is
+        # available through add_transaction()/begin_transaction(); the single
+        # _create/_update/_delete write sites are journaled directly.
         all_vectors = [r[2] for r in records]
         all_ids = [r[0] for r in records]
         all_payloads = [r[3] for r in records]
@@ -1097,7 +1059,153 @@ class Memory(MemoryBase):
                 except Exception as e:
                     logger.error(f"Failed to add history for {hr['memory_id']}: {e}")
 
-        # Phase 7: Batch entity linking
+        # Phase 7: Batch entity linking (best-effort auxiliary index)
+        self._batch_link_entities(persisted_records, search_filters)
+
+        # Phase 8: Save messages + return
+        self.db.save_messages(messages, session_scope)
+
+        returned_memories = [
+            {"id": r[0], "memory": r[1], "event": "ADD"}
+            for r in persisted_records
+        ]
+
+        keys, encoded_ids = process_telemetry_filters(filters)
+        capture_event(
+            "mem0.add",
+            self,
+            {"version": self.api_version, "keys": keys, "encoded_ids": encoded_ids, "sync_type": "sync"},
+        )
+        return returned_memories
+
+    def _extract_v3_records(self, *, messages, metadata, filters, prompt=None):
+        """V3 phases 0-5 as a pure planning step (no writes).
+
+        Returns ``(records, session_scope, search_filters)`` with records of
+        ``(memory_id, text, embedding, payload)``. The transaction layer
+        journals these records before any vector/history commit.
+        """
+        # Phase 0: Context gathering
+        session_scope = _build_session_scope(filters)
+        last_messages = self.db.get_last_messages(session_scope, limit=10)
+        parsed_messages = parse_messages(messages)
+
+        # Phase 1: Existing memory retrieval
+        search_filters = {k: v for k, v in filters.items() if k in ("user_id", "agent_id", "run_id") and v}
+        query_embedding = self.embedding_model.embed(parsed_messages, "search")
+        existing_results = self.vector_store.search(
+            query=parsed_messages,
+            vectors=query_embedding,
+            top_k=10,
+            filters=search_filters,
+        )
+
+        # Map UUIDs to integers (anti-hallucination)
+        existing_memories = []
+        uuid_mapping = {}
+        for idx, mem in enumerate(existing_results):
+            uuid_mapping[str(idx)] = mem.id
+            existing_memories.append({"id": str(idx), "text": mem.payload.get("data", "")})
+
+        # Phase 2: LLM extraction (single call)
+        is_agent_scoped = bool(filters.get("agent_id")) and not filters.get("user_id")
+        system_prompt = ADDITIVE_EXTRACTION_PROMPT
+        if is_agent_scoped:
+            system_prompt += AGENT_CONTEXT_SUFFIX
+
+        custom_instr = prompt or self.custom_instructions
+
+        user_prompt = generate_additive_extraction_prompt(
+            existing_memories=existing_memories,
+            new_messages=parsed_messages,
+            last_k_messages=last_messages,
+            custom_instructions=custom_instr,
+        )
+
+        try:
+            response = self.llm.generate_response(
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                response_format={"type": "json_object"},
+            )
+        except Exception as e:
+            # Re-raise so callers can implement provider fallback / retry.
+            logger.error(f"LLM extraction failed: {e}")
+            raise LLMError(f"LLM extraction failed: {e}") from e
+
+        # Parse response
+        try:
+            response = remove_code_blocks(response)
+            if not response or not response.strip():
+                extracted_memories = []
+            else:
+                try:
+                    extracted_memories = json.loads(response, strict=False).get("memory", [])
+                except json.JSONDecodeError:
+                    extracted_json = extract_json(response)
+                    extracted_memories = json.loads(extracted_json, strict=False).get("memory", [])
+        except Exception as e:
+            logger.error(f"Error parsing extraction response: {e}")
+            extracted_memories = []
+
+        if not extracted_memories:
+            return [], session_scope, search_filters
+
+        # Phase 3: Batch embed all extracted memory texts
+        mem_texts = [m.get("text", "") for m in extracted_memories if m.get("text")]
+        try:
+            mem_embeddings_list = self.embedding_model.embed_batch(mem_texts, "add")
+            embed_map = dict(zip(mem_texts, mem_embeddings_list))
+        except Exception:
+            # Fallback: embed individually
+            embed_map = {}
+            for text in mem_texts:
+                try:
+                    embed_map[text] = self.embedding_model.embed(text, "add")
+                except Exception as e:
+                    logger.warning(f"Failed to embed memory text: {e}")
+
+        # Phase 4: Per-memory CPU processing + Phase 5: Hash dedup
+        existing_hashes = set()
+        for mem in existing_results:
+            h = mem.payload.get("hash") if hasattr(mem, "payload") and mem.payload else None
+            if h:
+                existing_hashes.add(h)
+
+        records = []  # (memory_id, text, embedding, payload)
+        seen_hashes = set()  # dedup within the current batch
+        for mem in extracted_memories:
+            text = mem.get("text")
+            if not text or text not in embed_map:
+                continue
+
+            mem_hash = hashlib.md5(text.encode()).hexdigest()
+            if mem_hash in existing_hashes or mem_hash in seen_hashes:
+                logger.debug(f"Skipping duplicate memory (hash match): {text[:50]}")
+                continue
+            seen_hashes.add(mem_hash)
+
+            text_lemmatized = lemmatize_for_bm25(text)
+
+            memory_id = str(uuid.uuid4())
+            mem_metadata = deepcopy(metadata)
+            mem_metadata["data"] = text
+            mem_metadata["text_lemmatized"] = text_lemmatized
+            mem_metadata["hash"] = mem_hash
+            if "created_at" not in mem_metadata:
+                mem_metadata["created_at"] = datetime.now(timezone.utc).isoformat()
+            mem_metadata["updated_at"] = mem_metadata["created_at"]
+            if mem.get("attributed_to"):
+                mem_metadata["attributed_to"] = mem["attributed_to"]
+
+            records.append((memory_id, text, embed_map[text], mem_metadata))
+
+        return records, session_scope, search_filters
+
+    def _batch_link_entities(self, persisted_records, search_filters) -> None:
+        """Best-effort batch entity extraction/linking for committed records."""
         try:
             all_texts = [r[1] for r in persisted_records]
             all_entities = extract_entities_batch(all_texts)
@@ -1128,7 +1236,6 @@ class Memory(MemoryBase):
                             entity_embeddings.append(self.embedding_model.embed(t, "add"))
                         except Exception:
                             entity_embeddings.append(None)
-
 
                 if len(entity_embeddings) != len(ordered_keys):
                     logger.warning(
@@ -1203,21 +1310,359 @@ class Memory(MemoryBase):
         except Exception as e:
             logger.warning(f"Batch entity linking failed: {e}")
 
-        # Phase 8: Save messages + return
-        self.db.save_messages(messages, session_scope)
+    # ------------------------------------------------------------------
+    # Recoverable transactional write API (journal-first, idempotent retry)
+    # ------------------------------------------------------------------
 
-        returned_memories = [
-            {"id": r[0], "memory": r[1], "event": "ADD"}
-            for r in persisted_records
-        ]
+    def _normalize_add_request(
+        self,
+        messages,
+        *,
+        user_id,
+        agent_id,
+        run_id,
+        metadata,
+        timestamp,
+        expiration_date,
+        memory_type,
+    ):
+        """Shared validation/normalization for ``add``-style entry points."""
+        if timestamp is not None:
+            raise ValueError(get_temporal_feature_error_message("sync", "add", "timestamp"))
 
-        keys, encoded_ids = process_telemetry_filters(filters)
-        capture_event(
-            "mem0.add",
-            self,
-            {"version": self.api_version, "keys": keys, "encoded_ids": encoded_ids, "sync_type": "sync"},
+        normalized_expiration_date = _normalize_expiration_date(expiration_date)
+        processed_metadata, effective_filters = _build_filters_and_metadata(
+            user_id=user_id,
+            agent_id=agent_id,
+            run_id=run_id,
+            input_metadata=metadata,
         )
-        return returned_memories
+        if normalized_expiration_date is not None:
+            processed_metadata["expiration_date"] = normalized_expiration_date
+
+        if memory_type is not None and memory_type != MemoryType.PROCEDURAL.value:
+            raise Mem0ValidationError(
+                message=f"Invalid 'memory_type'. Please pass {MemoryType.PROCEDURAL.value} to create procedural memories.",
+                error_code="VALIDATION_002",
+                details={"provided_type": memory_type, "valid_type": MemoryType.PROCEDURAL.value},
+                suggestion=f"Use '{MemoryType.PROCEDURAL.value}' to create procedural memories.",
+            )
+
+        if isinstance(messages, str):
+            messages = [{"role": "user", "content": messages}]
+        elif isinstance(messages, dict):
+            messages = [messages]
+        elif not isinstance(messages, list):
+            raise Mem0ValidationError(
+                message="messages must be str, dict, or list[dict]",
+                error_code="VALIDATION_003",
+                details={"provided_type": type(messages).__name__, "valid_types": ["str", "dict", "list[dict]"]},
+                suggestion="Convert your input to a string, dictionary, or list of dictionaries.",
+            )
+
+        if self.config.llm.config.get("enable_vision"):
+            messages = parse_vision_messages(messages, self.llm, self.config.llm.config.get("vision_details"))
+        else:
+            messages = parse_vision_messages(messages)
+
+        return processed_metadata, effective_filters, messages, normalized_expiration_date
+
+    def _build_add_transaction_plan(
+        self,
+        messages,
+        processed_metadata,
+        effective_filters,
+        *,
+        infer: bool,
+        prompt: Optional[str],
+        idempotency_key: Optional[str],
+    ):
+        """Build the durable :class:`TransactionPlan` for an add request."""
+        scope_key = _build_session_scope(effective_filters)
+        if infer:
+            records, session_scope, search_filters = self._extract_v3_records(
+                messages=messages,
+                metadata=processed_metadata,
+                filters=effective_filters,
+                prompt=prompt,
+            )
+            items = [
+                PlannedItem(
+                    memory_id=r[0],
+                    op="ADD",
+                    event="ADD",
+                    new_memory=r[1],
+                    payload=r[3],
+                    embedding=r[2],
+                    history_kwargs={
+                        "created_at": r[3].get("created_at"),
+                        "updated_at": r[3].get("updated_at"),
+                    },
+                )
+                for r in records
+            ]
+            scope = search_filters
+        else:
+            items = self._build_raw_add_items(messages, processed_metadata)
+            session_scope = scope_key
+            scope = effective_filters
+
+        plan = TransactionPlan(
+            txn_kind="add_transaction",
+            scope_key=scope_key,
+            scope=scope,
+            idempotency_key=idempotency_key,
+            items=items,
+            request={"infer": infer, "message_count": len(messages)},
+        )
+        return plan, session_scope
+
+    def _build_raw_add_items(self, messages, metadata) -> List[PlannedItem]:
+        """Plan ``infer=False`` raw messages as stable-id ADD items."""
+        items: List[PlannedItem] = []
+        for message_dict in messages:
+            if (
+                not isinstance(message_dict, dict)
+                or message_dict.get("role") is None
+                or message_dict.get("content") is None
+            ):
+                logger.warning(f"Skipping invalid message format: {message_dict}")
+                continue
+            if message_dict["role"] == "system":
+                continue
+
+            per_msg_meta = deepcopy(metadata)
+            per_msg_meta["role"] = message_dict["role"]
+            actor_name = message_dict.get("name")
+            if actor_name:
+                per_msg_meta["actor_id"] = actor_name
+
+            msg_content = message_dict["content"]
+            msg_embeddings = self.embedding_model.embed(msg_content, "add")
+
+            memory_id = str(uuid.uuid4())
+            per_msg_meta["data"] = msg_content
+            per_msg_meta["hash"] = hashlib.md5(msg_content.encode()).hexdigest()
+            if "created_at" not in per_msg_meta:
+                per_msg_meta["created_at"] = datetime.now(timezone.utc).isoformat()
+            per_msg_meta["updated_at"] = per_msg_meta["created_at"]
+            per_msg_meta["text_lemmatized"] = lemmatize_for_bm25(msg_content)
+
+            items.append(
+                PlannedItem(
+                    memory_id=memory_id,
+                    op="ADD",
+                    event="ADD",
+                    new_memory=msg_content,
+                    payload=per_msg_meta,
+                    embedding=msg_embeddings,
+                    history_kwargs={
+                        "created_at": per_msg_meta.get("created_at"),
+                        "updated_at": per_msg_meta.get("updated_at"),
+                        "actor_id": per_msg_meta.get("actor_id"),
+                        "role": message_dict["role"],
+                    },
+                )
+            )
+        return items
+
+    def _run_add_transaction_post_commit(self, result: MemoryTransactionResult, plan: TransactionPlan,
+                                          messages, session_scope, *, link_entities: bool) -> None:
+        """Best-effort auxiliary steps after the memory transaction is committed."""
+        try:
+            if link_entities and result.results:
+                committed_ids = {entry["id"] for entry in result.results}
+                persisted_records = [
+                    (item.memory_id, item.new_memory, item.embedding, item.payload)
+                    for item in plan.items
+                    if item.memory_id in committed_ids
+                ]
+                self._batch_link_entities(persisted_records, plan.scope)
+            self.db.save_messages(messages, session_scope)
+        except Exception as e:
+            logger.warning(f"Post-commit side effects failed for transaction {result.transaction_id}: {e}")
+            result.warnings.append(f"post_commit: {type(e).__name__}: {e}")
+
+    def add_transaction(
+        self,
+        messages,
+        *,
+        idempotency_key: Optional[str] = None,
+        user_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        timestamp: Optional[Any] = None,
+        expiration_date: Optional[Any] = None,
+        infer: bool = True,
+        memory_type: Optional[str] = None,
+        prompt: Optional[str] = None,
+    ) -> MemoryTransactionResult:
+        """Add memories as one recoverable journal-first transaction.
+
+        Same input surface as :meth:`add`, plus ``idempotency_key`` for
+        exactly-once submission. The returned
+        :class:`~mem0.memory.transactions.MemoryTransactionResult` is a direct
+        verdict — callers do not need to know the extraction/merge/commit
+        phases:
+
+        * ``result.success``/``result.ok`` is True when the transaction is
+          committed (including a duplicate replay of an already committed key).
+        * ``result.status`` is one of ``committed``, ``duplicate``,
+          ``cancelled``, ``pending``, ``failed``.
+        * A ``pending``/``failed`` result is recoverable: call
+          :meth:`recover_transaction` with ``result.transaction_id`` or re-call
+          ``add_transaction`` with the same ``idempotency_key``; retries are
+          idempotent by memory id and never double-commit.
+
+        The classic :meth:`add` call remains available and unchanged in shape;
+        this method is the opt-in transactional surface.
+        """
+        temporal_usage_notice = detect_temporal_usage_from_metadata(metadata)
+        processed_metadata, effective_filters, messages, _expiration = self._normalize_add_request(
+            messages,
+            user_id=user_id,
+            agent_id=agent_id,
+            run_id=run_id,
+            metadata=metadata,
+            timestamp=timestamp,
+            expiration_date=expiration_date,
+            memory_type=memory_type,
+        )
+
+        # Procedural memories already write through the journaled _create_memory;
+        # wrap their classic {"results": [...]} verdict in the transaction result.
+        if agent_id is not None and memory_type == MemoryType.PROCEDURAL.value:
+            proc = self._create_procedural_memory(messages, metadata=processed_metadata, prompt=prompt)
+            proc_results = proc.get("results", []) if isinstance(proc, dict) else []
+            result = MemoryTransactionResult(
+                transaction_id=f"procedural-{uuid.uuid4().hex}",
+                outcome=TransactionOutcome.COMMITTED,
+                journal_status=JOURNAL_APPLIED,
+                idempotency_key=idempotency_key,
+                results=proc_results,
+                memory_ids=[item.get("id") for item in proc_results if item.get("id")],
+                item_count=len(proc_results),
+                applied_count=len(proc_results),
+                scope=effective_filters,
+                committed_at=datetime.now(timezone.utc).isoformat(),
+            )
+            self._emit_add_notices(result.results, temporal_usage_notice, "sync")
+            return result
+
+        plan, session_scope = self._build_add_transaction_plan(
+            messages,
+            processed_metadata,
+            effective_filters,
+            infer=infer,
+            prompt=prompt,
+            idempotency_key=idempotency_key,
+        )
+        result = self._tx().submit_plan(plan)
+        # A duplicate replay or a durable cancellation belongs to an earlier
+        # submission; its auxiliary side effects already ran (or must not run).
+        if result.outcome not in (TransactionOutcome.DUPLICATE, TransactionOutcome.CANCELLED):
+            self._run_add_transaction_post_commit(
+                result, plan, messages, session_scope, link_entities=bool(infer)
+            )
+
+        keys, encoded_ids = process_telemetry_filters(effective_filters)
+        capture_event(
+            "mem0.add_transaction",
+            self,
+            {"version": self.api_version, "keys": keys, "encoded_ids": encoded_ids,
+             "sync_type": "sync", "outcome": result.outcome.value},
+        )
+        self._emit_add_notices(result.results, temporal_usage_notice, "sync")
+        return result
+
+    def begin_transaction(
+        self,
+        messages,
+        *,
+        idempotency_key: Optional[str] = None,
+        user_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        timestamp: Optional[Any] = None,
+        expiration_date: Optional[Any] = None,
+        infer: bool = True,
+        memory_type: Optional[str] = None,
+        prompt: Optional[str] = None,
+    ) -> MemoryTransactionHandle:
+        """Plan + journal a write and return a handle for explicit ``commit()``/``cancel()``.
+
+        The plan (extraction + conflict merge + embeddings) is durable in the
+        journal as PENDING; no vector mutation happens until
+        :meth:`MemoryTransactionHandle.commit` is called. Cancelling the handle
+        before commit produces a durable ``cancelled`` result and the recovery
+        sweep never replays it.
+        """
+        processed_metadata, effective_filters, messages, _expiration = self._normalize_add_request(
+            messages,
+            user_id=user_id,
+            agent_id=agent_id,
+            run_id=run_id,
+            metadata=metadata,
+            timestamp=timestamp,
+            expiration_date=expiration_date,
+            memory_type=memory_type,
+        )
+        plan, session_scope = self._build_add_transaction_plan(
+            messages,
+            processed_metadata,
+            effective_filters,
+            infer=infer,
+            prompt=prompt,
+            idempotency_key=idempotency_key,
+        )
+        coordinator = self._tx()
+        prepared = coordinator.prepare_plan(plan)
+
+        def _after_commit(res: MemoryTransactionResult, pl: TransactionPlan) -> None:
+            if res.outcome == TransactionOutcome.DUPLICATE:
+                return  # the original submission already ran these side effects
+            self._run_add_transaction_post_commit(
+                res, pl, messages, session_scope, link_entities=bool(infer)
+            )
+
+        return MemoryTransactionHandle(coordinator, prepared, plan, on_commit=_after_commit)
+
+    def commit_transaction(self, transaction_id: str) -> MemoryTransactionResult:
+        """Commit a prepared transaction by id (idempotent)."""
+        return self._tx().commit_txn(transaction_id)
+
+    def cancel_transaction(self, transaction_id: str, reason: Optional[str] = None) -> MemoryTransactionResult:
+        """Cancel a PENDING transaction that has not applied vector mutations."""
+        return self._tx().cancel_txn(transaction_id, reason=reason)
+
+    def recover_transaction(self, transaction_id: str, max_retries: Optional[int] = None) -> MemoryTransactionResult:
+        """Replay one transaction idempotently (reconcile-first by memory id)."""
+        return self._tx().recover_txn(transaction_id, max_retries=max_retries)
+
+    def recover_pending_transactions(
+        self, *, pending_timeout: float = 0.0, max_retries: Optional[int] = None
+    ) -> Dict[str, str]:
+        """Sweep all mature PENDING/COMMITTING journal rows. Returns txn_id -> outcome."""
+        return self._tx().recover_pending(pending_timeout=pending_timeout, max_retries=max_retries)
+
+    def get_transaction(self, transaction_id: str) -> MemoryTransactionResult:
+        """Fetch the current verdict for a transaction id."""
+        return self._tx().get_result(transaction_id)
+
+    def list_transactions(self, status: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+        """List journal transactions (optionally filtered by journal status)."""
+        return self._tx().list_transactions(status=status, limit=limit)
+
+    def _emit_add_notices(self, results: List[Dict[str, Any]], temporal_usage_notice, sync_type: str) -> None:
+        scale_threshold_notice = detect_scale_threshold_from_add_result(self, results)
+        if temporal_usage_notice:
+            display_temporal_usage_notice(self, sync_type, "add", *temporal_usage_notice)
+        elif scale_threshold_notice:
+            display_scale_threshold_notice(self, sync_type, "add", *scale_threshold_notice)
+        else:
+            display_first_run_notice(self, sync_type, "add")
 
     def get(self, memory_id):
         """
@@ -1232,6 +1677,12 @@ class Memory(MemoryBase):
         capture_event("mem0.get", self, {"memory_id": memory_id, "sync_type": "sync"})
         memory = self.vector_store.get(vector_id=memory_id)
         if not memory:
+            display_first_run_notice(self, "sync", "get")
+            return None
+        if memory_id in self._uncommitted_memory_ids():
+            # The vector row exists (crash window / parked txn) but its
+            # transaction has not committed: search/get must not see it.
+            logger.debug(f"Hiding uncommitted memory {memory_id} from get()")
             display_first_run_notice(self, "sync", "get")
             return None
 
@@ -1352,6 +1803,9 @@ class Memory(MemoryBase):
                 actual_memories = memories_result
         else:
             actual_memories = memories_result
+
+        # Visibility gate: drop rows belonging to transactions that never APPLIED.
+        actual_memories = self._filter_committed_vector_rows(actual_memories)
 
         promoted_payload_keys = [
             "user_id",
@@ -1678,12 +2132,18 @@ class Memory(MemoryBase):
             entity_boosts = self._compute_entity_boosts(query_entities, filters)
 
         # Step 7: Build candidate set from semantic results
+        hidden_txn_ids = self._uncommitted_memory_ids()
         candidates = []
         for mem in semantic_results:
             payload = mem.payload if hasattr(mem, 'payload') else {}
             if not show_expired and _payload_is_expired(payload):
                 continue
             mem_id = str(mem.id)
+            if mem_id in hidden_txn_ids:
+                # Uncommitted transaction (crash window / parked / aborted):
+                # search must only surface committed versions.
+                logger.debug(f"Filtering uncommitted memory {mem_id} from search")
+                continue
             candidates.append({
                 "id": mem_id,
                 "score": mem.score,
@@ -1987,21 +2447,35 @@ class Memory(MemoryBase):
         new_metadata["updated_at"] = new_metadata["created_at"]
         new_metadata["text_lemmatized"] = lemmatize_for_bm25(data)
 
-        self.vector_store.insert(
-            vectors=[embeddings],
-            ids=[memory_id],
-            payloads=[new_metadata],
+        txn_result = self._tx().submit_mutation(
+            op="ADD",
+            memory_id=memory_id,
+            new_memory=data,
+            old_memory=None,
+            event="ADD",
+            payload=new_metadata,
+            embedding=embeddings,
+            history_kwargs={
+                "created_at": new_metadata.get("created_at"),
+                "updated_at": new_metadata.get("updated_at"),
+                "actor_id": new_metadata.get("actor_id"),
+                "role": new_metadata.get("role"),
+            },
+            scope_key=_build_session_scope(new_metadata),
+            scope={k: new_metadata.get(k) for k in ("user_id", "agent_id", "run_id") if new_metadata.get(k)},
         )
-        self.db.add_history(
-            memory_id,
-            None,
-            data,
-            "ADD",
-            created_at=new_metadata.get("created_at"),
-            updated_at=new_metadata.get("updated_at"),
-            actor_id=new_metadata.get("actor_id"),
-            role=new_metadata.get("role"),
-        )
+        if not txn_result.ok:
+            # The journal row is durable and recoverable by transaction id;
+            # keep raising the historical error type so existing callers and
+            # the REST layer keep mapping this to a store failure.
+            raise VectorStoreError(
+                txn_result.error or f"Failed to commit ADD for memory {memory_id}",
+                details={
+                    "transaction_id": txn_result.transaction_id,
+                    "memory_id": memory_id,
+                    "recoverable": txn_result.recoverable,
+                },
+            )
         return memory_id
 
     def _create_procedural_memory(self, messages, metadata=None, prompt=None):
@@ -2084,25 +2558,36 @@ class Memory(MemoryBase):
         else:
             embeddings = self.embedding_model.embed(data, "update")
 
-        updated = self.vector_store.update(
-            vector_id=memory_id,
-            vector=embeddings,
+        txn_result = self._tx().submit_mutation(
+            op="UPDATE",
+            memory_id=memory_id,
+            new_memory=data,
+            old_memory=prev_value,
+            event="UPDATE",
             payload=new_metadata,
+            embedding=embeddings,
+            history_kwargs={
+                "created_at": new_metadata["created_at"],
+                "updated_at": new_metadata["updated_at"],
+                "actor_id": new_metadata.get("actor_id"),
+                "role": new_metadata.get("role"),
+            },
+            scope_key=_build_session_scope(new_metadata),
+            scope={k: new_metadata.get(k) for k in ("user_id", "agent_id", "run_id") if new_metadata.get(k)},
         )
-        if updated is False:
-            raise ValueError(f"Memory with id {memory_id} not found. Please provide a valid 'memory_id'")
+        if not txn_result.ok:
+            message = txn_result.error or f"Failed to commit UPDATE for memory {memory_id}"
+            if "not found" in message.lower():
+                raise ValueError(f"Memory with id {memory_id} not found. Please provide a valid 'memory_id'")
+            raise VectorStoreError(
+                message,
+                details={
+                    "transaction_id": txn_result.transaction_id,
+                    "memory_id": memory_id,
+                    "recoverable": txn_result.recoverable,
+                },
+            )
         logger.info(f"Updating memory with ID {memory_id=} with {data=}")
-
-        self.db.add_history(
-            memory_id,
-            prev_value,
-            data,
-            "UPDATE",
-            created_at=new_metadata["created_at"],
-            updated_at=new_metadata["updated_at"],
-            actor_id=new_metadata.get("actor_id"),
-            role=new_metadata.get("role"),
-        )
 
         # Entity-store cleanup: strip this memory's id from old-text entities,
         # then re-extract entities from the new text and link them back.
@@ -2124,18 +2609,33 @@ class Memory(MemoryBase):
         updated_at = datetime.now(timezone.utc).isoformat()
         payload = existing_memory.payload or {}
         session_filters = {k: payload[k] for k in ("user_id", "agent_id", "run_id") if payload.get(k)}
-        self.vector_store.delete(vector_id=memory_id)
-        self.db.add_history(
-            memory_id,
-            prev_value,
-            None,
-            "DELETE",
-            created_at=created_at,
-            updated_at=updated_at,
-            actor_id=existing_memory.payload.get("actor_id"),
-            role=existing_memory.payload.get("role"),
-            is_deleted=1,
+        txn_result = self._tx().submit_mutation(
+            op="DELETE",
+            memory_id=memory_id,
+            new_memory=None,
+            old_memory=prev_value,
+            event="DELETE",
+            payload=payload,
+            embedding=None,
+            history_kwargs={
+                "created_at": created_at,
+                "updated_at": updated_at,
+                "is_deleted": 1,
+                "actor_id": existing_memory.payload.get("actor_id"),
+                "role": existing_memory.payload.get("role"),
+            },
+            scope_key=_build_session_scope(session_filters),
+            scope=session_filters,
         )
+        if not txn_result.ok:
+            raise VectorStoreError(
+                txn_result.error or f"Failed to commit DELETE for memory {memory_id}",
+                details={
+                    "transaction_id": txn_result.transaction_id,
+                    "memory_id": memory_id,
+                    "recoverable": txn_result.recoverable,
+                },
+            )
 
         # Entity-store cleanup: strip this memory's id from any entity records
         # that linked to it. Non-fatal — the helper swallows errors.
@@ -2172,6 +2672,9 @@ class Memory(MemoryBase):
                 logger.warning(f"Failed to reset entity store: {e}")
             self._entity_store = None
 
+        # Point the transaction coordinator at the freshly created stores.
+        self.tx_coordinator.bind(self.db, self.vector_store)
+
         capture_event("mem0.reset", self, {"sync_type": "sync"})
         display_first_run_notice(self, "sync", "reset")
 
@@ -2206,6 +2709,10 @@ class AsyncMemory(MemoryBase):
         )
         self.llm = LlmFactory.create(self.config.llm.provider, self.config.llm.config)
         self.db = SQLiteManager(self.config.history_db_path)
+        # Journal-first recoverable write coordinator (mem0 #7982). It falls
+        # back to the classic direct write sequence when ``self.db`` is a
+        # test double rather than a real SQLiteManager.
+        self.tx_coordinator = TransactionCoordinator(self.db, self.vector_store)
         self.collection_name = self.config.vector_store.config.collection_name
         self.api_version = self.config.version
         self.custom_instructions = self.config.custom_instructions
@@ -2238,6 +2745,37 @@ class AsyncMemory(MemoryBase):
             )
 
         capture_event("mem0.init", self, {"sync_type": "async"})
+        self._recover_transactions_on_startup_async()
+
+    def _recover_transactions_on_startup_async(self) -> None:
+        """Sync constructor hook: run the blocking sweep off the event loop's caller."""
+        try:
+            if not self.tx_coordinator.durable:
+                return
+            outcomes = self.tx_coordinator.recover_pending(pending_timeout=0.0)
+            if outcomes:
+                logger.info("Startup transaction recovery processed %d journal row(s): %s", len(outcomes), outcomes)
+        except Exception as e:
+            logger.debug(f"Startup transaction recovery skipped (async): {e}")
+
+    async def _uncommitted_memory_ids_async(self) -> set:
+        try:
+            if isinstance(self.db, SQLiteManager) and getattr(self.db, "connection", None) is not None:
+                return set(await asyncio.to_thread(self.db.get_uncommitted_memory_ids))
+        except Exception as e:
+            logger.debug(f"Transaction visibility filter unavailable, failing open: {e}")
+        return set()
+
+    async def _filter_committed_vector_rows_async(self, rows):
+        hidden = await self._uncommitted_memory_ids_async()
+        if not hidden:
+            return rows
+        return [row for row in rows if getattr(row, "id", None) not in hidden]
+
+    def _tx(self) -> TransactionCoordinator:
+        """Return the transaction coordinator bound to the current stores (async)."""
+        self.tx_coordinator.bind(self.db, self.vector_store)
+        return self.tx_coordinator
 
     @property
     def project(self):
@@ -2468,6 +3006,8 @@ class AsyncMemory(MemoryBase):
         memory_type: Optional[str] = None,
         prompt: Optional[str] = None,
         llm=None,
+        idempotency_key: Optional[str] = None,
+        transactional: bool = False,
     ):
         """
         Create a new memory asynchronously.
@@ -2495,6 +3035,24 @@ class AsyncMemory(MemoryBase):
         Returns:
             dict: A dictionary containing the result of the memory addition operation.
         """
+        # Opt-in recoverable transactional path; the default call keeps the
+        # classic pipeline and {"results": [...]} return shape. The custom
+        # procedural ``llm`` override only exists on the classic path.
+        if (idempotency_key is not None or transactional) and llm is None:
+            return await self.add_transaction(
+                messages,
+                idempotency_key=idempotency_key,
+                user_id=user_id,
+                agent_id=agent_id,
+                run_id=run_id,
+                metadata=metadata,
+                timestamp=timestamp,
+                expiration_date=expiration_date,
+                infer=infer,
+                memory_type=memory_type,
+                prompt=prompt,
+            )
+
         if timestamp is not None:
             raise ValueError(await get_temporal_feature_error_message_async("async", "add", "timestamp"))
 
@@ -2902,6 +3460,506 @@ class AsyncMemory(MemoryBase):
         )
         return returned_memories
 
+    # ------------------------------------------------------------------
+    # Recoverable transactional write API (async mirror of Memory)
+    # ------------------------------------------------------------------
+
+    def _normalize_add_request_async(
+        self,
+        messages,
+        *,
+        user_id,
+        agent_id,
+        run_id,
+        metadata,
+        timestamp,
+        expiration_date,
+        memory_type,
+    ):
+        if timestamp is not None:
+            raise ValueError(get_temporal_feature_error_message("async", "add", "timestamp"))
+
+        normalized_expiration_date = _normalize_expiration_date(expiration_date)
+        processed_metadata, effective_filters = _build_filters_and_metadata(
+            user_id=user_id,
+            agent_id=agent_id,
+            run_id=run_id,
+            input_metadata=metadata,
+        )
+        if normalized_expiration_date is not None:
+            processed_metadata["expiration_date"] = normalized_expiration_date
+
+        if memory_type is not None and memory_type != MemoryType.PROCEDURAL.value:
+            raise Mem0ValidationError(
+                message=f"Invalid 'memory_type'. Please pass {MemoryType.PROCEDURAL.value} to create procedural memories.",
+                error_code="VALIDATION_002",
+                details={"provided_type": memory_type, "valid_type": MemoryType.PROCEDURAL.value},
+                suggestion=f"Use '{MemoryType.PROCEDURAL.value}' to create procedural memories.",
+            )
+
+        if isinstance(messages, str):
+            messages = [{"role": "user", "content": messages}]
+        elif isinstance(messages, dict):
+            messages = [messages]
+        elif not isinstance(messages, list):
+            raise Mem0ValidationError(
+                message="messages must be str, dict, or list[dict]",
+                error_code="VALIDATION_003",
+                details={"provided_type": type(messages).__name__, "valid_types": ["str", "dict", "list[dict]"]},
+                suggestion="Convert your input to a string, dictionary, or list of dictionaries.",
+            )
+
+        if self.config.llm.config.get("enable_vision"):
+            messages = parse_vision_messages(messages, self.llm, self.config.llm.config.get("vision_details"))
+        else:
+            messages = parse_vision_messages(messages)
+
+        return processed_metadata, effective_filters, messages, normalized_expiration_date
+
+    async def _extract_v3_records_async(self, *, messages, metadata, filters, prompt=None):
+        """Async V3 phases 0-5 as a pure planning step (no writes)."""
+        session_scope = _build_session_scope(filters)
+        last_messages = await asyncio.to_thread(self.db.get_last_messages, session_scope, 10)
+        parsed_messages = parse_messages(messages)
+
+        search_filters = {k: v for k, v in filters.items() if k in ("user_id", "agent_id", "run_id") and v}
+        query_embedding = await asyncio.to_thread(self.embedding_model.embed, parsed_messages, "search")
+        existing_results = await asyncio.to_thread(
+            self.vector_store.search,
+            query=parsed_messages,
+            vectors=query_embedding,
+            top_k=10,
+            filters=search_filters,
+        )
+
+        existing_memories = []
+        for idx, mem in enumerate(existing_results):
+            existing_memories.append({"id": str(idx), "text": mem.payload.get("data", "")})
+
+        is_agent_scoped = bool(filters.get("agent_id")) and not filters.get("user_id")
+        system_prompt = ADDITIVE_EXTRACTION_PROMPT
+        if is_agent_scoped:
+            system_prompt += AGENT_CONTEXT_SUFFIX
+
+        custom_instr = prompt or self.custom_instructions
+        user_prompt = generate_additive_extraction_prompt(
+            existing_memories=existing_memories,
+            new_messages=parsed_messages,
+            last_k_messages=last_messages,
+            custom_instructions=custom_instr,
+        )
+
+        try:
+            response = await asyncio.to_thread(
+                self.llm.generate_response,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                response_format={"type": "json_object"},
+            )
+        except Exception as e:
+            logger.error(f"LLM extraction failed (async): {e}")
+            raise LLMError(f"LLM extraction failed: {e}") from e
+
+        try:
+            response = remove_code_blocks(response)
+            if not response or not response.strip():
+                extracted_memories = []
+            else:
+                try:
+                    extracted_memories = json.loads(response, strict=False).get("memory", [])
+                except json.JSONDecodeError:
+                    extracted_json = extract_json(response)
+                    extracted_memories = json.loads(extracted_json, strict=False).get("memory", [])
+        except Exception as e:
+            logger.error(f"Error parsing extraction response (async): {e}")
+            extracted_memories = []
+
+        if not extracted_memories:
+            return [], session_scope, search_filters
+
+        mem_texts = [m.get("text", "") for m in extracted_memories if m.get("text")]
+        try:
+            mem_embeddings_list = await asyncio.to_thread(self.embedding_model.embed_batch, mem_texts, "add")
+            embed_map = dict(zip(mem_texts, mem_embeddings_list))
+        except Exception:
+            embed_map = {}
+            for text in mem_texts:
+                try:
+                    embed_map[text] = await asyncio.to_thread(self.embedding_model.embed, text, "add")
+                except Exception as e:
+                    logger.warning(f"Failed to embed memory text (async): {e}")
+
+        existing_hashes = set()
+        for mem in existing_results:
+            h = mem.payload.get("hash") if hasattr(mem, "payload") and mem.payload else None
+            if h:
+                existing_hashes.add(h)
+
+        records = []
+        seen_hashes = set()
+        for mem in extracted_memories:
+            text = mem.get("text")
+            if not text or text not in embed_map:
+                continue
+            mem_hash = hashlib.md5(text.encode()).hexdigest()
+            if mem_hash in existing_hashes or mem_hash in seen_hashes:
+                logger.debug(f"Skipping duplicate memory (hash match, async): {text[:50]}")
+                continue
+            seen_hashes.add(mem_hash)
+
+            text_lemmatized = lemmatize_for_bm25(text)
+            memory_id = str(uuid.uuid4())
+            mem_metadata = deepcopy(metadata)
+            mem_metadata["data"] = text
+            mem_metadata["text_lemmatized"] = text_lemmatized
+            mem_metadata["hash"] = mem_hash
+            if "created_at" not in mem_metadata:
+                mem_metadata["created_at"] = datetime.now(timezone.utc).isoformat()
+            mem_metadata["updated_at"] = mem_metadata["created_at"]
+            if mem.get("attributed_to"):
+                mem_metadata["attributed_to"] = mem["attributed_to"]
+
+            records.append((memory_id, text, embed_map[text], mem_metadata))
+
+        return records, session_scope, search_filters
+
+    async def _build_raw_add_items_async(self, messages, metadata) -> List[PlannedItem]:
+        items: List[PlannedItem] = []
+        for message_dict in messages:
+            if (
+                not isinstance(message_dict, dict)
+                or message_dict.get("role") is None
+                or message_dict.get("content") is None
+            ):
+                logger.warning(f"Skipping invalid message format (async): {message_dict}")
+                continue
+            if message_dict["role"] == "system":
+                continue
+
+            per_msg_meta = deepcopy(metadata)
+            per_msg_meta["role"] = message_dict["role"]
+            actor_name = message_dict.get("name")
+            if actor_name:
+                per_msg_meta["actor_id"] = actor_name
+
+            msg_content = message_dict["content"]
+            msg_embeddings = await asyncio.to_thread(self.embedding_model.embed, msg_content, "add")
+
+            memory_id = str(uuid.uuid4())
+            per_msg_meta["data"] = msg_content
+            per_msg_meta["hash"] = hashlib.md5(msg_content.encode()).hexdigest()
+            if "created_at" not in per_msg_meta:
+                per_msg_meta["created_at"] = datetime.now(timezone.utc).isoformat()
+            per_msg_meta["updated_at"] = per_msg_meta["created_at"]
+            per_msg_meta["text_lemmatized"] = lemmatize_for_bm25(msg_content)
+
+            items.append(
+                PlannedItem(
+                    memory_id=memory_id,
+                    op="ADD",
+                    event="ADD",
+                    new_memory=msg_content,
+                    payload=per_msg_meta,
+                    embedding=msg_embeddings,
+                    history_kwargs={
+                        "created_at": per_msg_meta.get("created_at"),
+                        "updated_at": per_msg_meta.get("updated_at"),
+                        "actor_id": per_msg_meta.get("actor_id"),
+                        "role": message_dict["role"],
+                    },
+                )
+            )
+        return items
+
+    async def _batch_link_entities_async(self, persisted_records, search_filters) -> None:
+        """Best-effort batch entity linking for committed records (async)."""
+        try:
+            all_texts = [r[1] for r in persisted_records]
+            all_entities = await asyncio.to_thread(extract_entities_batch, all_texts)
+
+            global_entities = {}
+            for idx, (memory_id, text, embedding, payload) in enumerate(persisted_records):
+                entities = all_entities[idx] if idx < len(all_entities) else []
+                for entity_type, entity_text in entities:
+                    key = self._normalize_entity_text(entity_text)
+                    if key in global_entities:
+                        global_entities[key][2].add(memory_id)
+                    else:
+                        global_entities[key] = [entity_type, entity_text, {memory_id}]
+
+            if global_entities:
+                ordered_keys = list(global_entities.keys())
+                entity_texts = [global_entities[k][1] for k in ordered_keys]
+                try:
+                    entity_embeddings = await asyncio.to_thread(self.embedding_model.embed_batch, entity_texts, "add")
+                except Exception:
+                    entity_embeddings = []
+                    for t in entity_texts:
+                        try:
+                            entity_embeddings.append(await asyncio.to_thread(self.embedding_model.embed, t, "add"))
+                        except Exception:
+                            entity_embeddings.append(None)
+
+                if len(entity_embeddings) != len(ordered_keys):
+                    entity_embeddings = list(entity_embeddings[: len(ordered_keys)])
+                    entity_embeddings += [None] * (len(ordered_keys) - len(entity_embeddings))
+
+                valid = [(i, k) for i, k in enumerate(ordered_keys) if entity_embeddings[i] is not None]
+                if valid:
+                    valid_indices, valid_keys = zip(*valid)
+                    valid_vectors = [entity_embeddings[i] for i in valid_indices]
+                    exact_matches = await asyncio.to_thread(self._existing_entities_by_text, search_filters)
+                    valid_texts = [global_entities[k][1] for k in valid_keys]
+                    existing_matches = await asyncio.to_thread(
+                        self.entity_store.search_batch,
+                        queries=valid_texts,
+                        vectors_list=valid_vectors,
+                        top_k=1,
+                        filters=search_filters,
+                    )
+                    to_insert_vectors, to_insert_ids, to_insert_payloads = [], [], []
+                    for j, key in enumerate(valid_keys):
+                        entity_type, entity_text, memory_ids = global_entities[key]
+                        matches = existing_matches[j] if j < len(existing_matches) else []
+                        exact_match = exact_matches.get(key)
+                        semantic_match = matches[0] if matches and matches[0].score >= 0.95 else None
+                        match = exact_match or semantic_match
+                        if match:
+                            payload = match.payload or {}
+                            linked = set(payload.get("linked_memory_ids", []))
+                            linked |= memory_ids
+                            payload["linked_memory_ids"] = sorted(linked)
+                            try:
+                                await asyncio.to_thread(
+                                    self.entity_store.update,
+                                    vector_id=match.id,
+                                    vector=None,
+                                    payload=payload,
+                                )
+                            except Exception as e:
+                                logger.debug(f"Entity update failed for '{entity_text}' (async): {e}")
+                        else:
+                            to_insert_vectors.append(valid_vectors[j])
+                            to_insert_ids.append(str(uuid.uuid4()))
+                            to_insert_payloads.append({
+                                "data": entity_text,
+                                "entity_type": entity_type,
+                                "linked_memory_ids": sorted(memory_ids),
+                                **search_filters,
+                            })
+                    if to_insert_vectors:
+                        try:
+                            await asyncio.to_thread(
+                                self.entity_store.insert,
+                                vectors=to_insert_vectors,
+                                ids=to_insert_ids,
+                                payloads=to_insert_payloads,
+                            )
+                        except Exception as e:
+                            logger.warning(f"Batch entity insert failed (async txn): {e}")
+        except Exception as e:
+            logger.warning(f"Batch entity linking failed (async txn): {e}")
+
+    async def _build_add_transaction_plan_async(
+        self, messages, processed_metadata, effective_filters, *, infer, prompt, idempotency_key
+    ):
+        scope_key = _build_session_scope(effective_filters)
+        if infer:
+            records, session_scope, search_filters = await self._extract_v3_records_async(
+                messages=messages,
+                metadata=processed_metadata,
+                filters=effective_filters,
+                prompt=prompt,
+            )
+            items = [
+                PlannedItem(
+                    memory_id=r[0],
+                    op="ADD",
+                    event="ADD",
+                    new_memory=r[1],
+                    payload=r[3],
+                    embedding=r[2],
+                    history_kwargs={
+                        "created_at": r[3].get("created_at"),
+                        "updated_at": r[3].get("updated_at"),
+                    },
+                )
+                for r in records
+            ]
+            scope = search_filters
+        else:
+            items = await self._build_raw_add_items_async(messages, processed_metadata)
+            session_scope = scope_key
+            scope = effective_filters
+
+        plan = TransactionPlan(
+            txn_kind="add_transaction",
+            scope_key=scope_key,
+            scope=scope,
+            idempotency_key=idempotency_key,
+            items=items,
+            request={"infer": infer, "message_count": len(messages)},
+        )
+        return plan, session_scope
+
+    async def _emit_add_notices_async(self, results, temporal_usage_notice) -> None:
+        scale_threshold_notice = await asyncio.to_thread(detect_scale_threshold_from_add_result, self, results)
+        if temporal_usage_notice:
+            await display_temporal_usage_notice_async(self, "async", "add", *temporal_usage_notice)
+        elif scale_threshold_notice:
+            await display_scale_threshold_notice_async(self, "async", "add", *scale_threshold_notice)
+        else:
+            await display_first_run_notice_async(self, "async", "add")
+
+    async def add_transaction(
+        self,
+        messages,
+        *,
+        idempotency_key: Optional[str] = None,
+        user_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        timestamp: Optional[Any] = None,
+        expiration_date: Optional[Any] = None,
+        infer: bool = True,
+        memory_type: Optional[str] = None,
+        prompt: Optional[str] = None,
+    ) -> MemoryTransactionResult:
+        """Async counterpart of :meth:`Memory.add_transaction`."""
+        temporal_usage_notice = detect_temporal_usage_from_metadata(metadata)
+        processed_metadata, effective_filters, messages, _expiration = self._normalize_add_request_async(
+            messages,
+            user_id=user_id,
+            agent_id=agent_id,
+            run_id=run_id,
+            metadata=metadata,
+            timestamp=timestamp,
+            expiration_date=expiration_date,
+            memory_type=memory_type,
+        )
+
+        if agent_id is not None and memory_type == MemoryType.PROCEDURAL.value:
+            proc = await self._create_procedural_memory(messages, metadata=processed_metadata, prompt=prompt)
+            proc_results = proc.get("results", []) if isinstance(proc, dict) else []
+            result = MemoryTransactionResult(
+                transaction_id=f"procedural-{uuid.uuid4().hex}",
+                outcome=TransactionOutcome.COMMITTED,
+                journal_status=JOURNAL_APPLIED,
+                idempotency_key=idempotency_key,
+                results=proc_results,
+                memory_ids=[item.get("id") for item in proc_results if item.get("id")],
+                item_count=len(proc_results),
+                applied_count=len(proc_results),
+                scope=effective_filters,
+                committed_at=datetime.now(timezone.utc).isoformat(),
+            )
+            await self._emit_add_notices_async(result.results, temporal_usage_notice)
+            return result
+
+        plan, session_scope = await self._build_add_transaction_plan_async(
+            messages,
+            processed_metadata,
+            effective_filters,
+            infer=infer,
+            prompt=prompt,
+            idempotency_key=idempotency_key,
+        )
+        coordinator = self._tx()
+        result = await asyncio.to_thread(coordinator.submit_plan, plan)
+
+        if result.outcome not in (TransactionOutcome.DUPLICATE, TransactionOutcome.CANCELLED):
+            try:
+                if infer and result.results:
+                    committed_ids = {entry["id"] for entry in result.results}
+                    persisted_records = [
+                        (item.memory_id, item.new_memory, item.embedding, item.payload)
+                        for item in plan.items
+                        if item.memory_id in committed_ids
+                    ]
+                    await self._batch_link_entities_async(persisted_records, plan.scope)
+                await asyncio.to_thread(self.db.save_messages, messages, session_scope)
+            except Exception as e:
+                logger.warning(f"Post-commit side effects failed for transaction {result.transaction_id} (async): {e}")
+                result.warnings.append(f"post_commit: {type(e).__name__}: {e}")
+
+        keys, encoded_ids = process_telemetry_filters(effective_filters)
+        capture_event(
+            "mem0.add_transaction",
+            self,
+            {"version": self.api_version, "keys": keys, "encoded_ids": encoded_ids,
+             "sync_type": "async", "outcome": result.outcome.value},
+        )
+        await self._emit_add_notices_async(result.results, temporal_usage_notice)
+        return result
+
+    async def prepare_transaction(
+        self,
+        messages,
+        *,
+        idempotency_key: Optional[str] = None,
+        user_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        timestamp: Optional[Any] = None,
+        expiration_date: Optional[Any] = None,
+        infer: bool = True,
+        memory_type: Optional[str] = None,
+        prompt: Optional[str] = None,
+    ) -> MemoryTransactionResult:
+        """Plan + journal an async write as PENDING; commit/cancel by id."""
+        processed_metadata, effective_filters, messages, _expiration = self._normalize_add_request_async(
+            messages,
+            user_id=user_id,
+            agent_id=agent_id,
+            run_id=run_id,
+            metadata=metadata,
+            timestamp=timestamp,
+            expiration_date=expiration_date,
+            memory_type=memory_type,
+        )
+        plan, _session_scope = await self._build_add_transaction_plan_async(
+            messages,
+            processed_metadata,
+            effective_filters,
+            infer=infer,
+            prompt=prompt,
+            idempotency_key=idempotency_key,
+        )
+        coordinator = self._tx()
+        return await asyncio.to_thread(coordinator.prepare_plan, plan)
+
+    async def commit_transaction(self, transaction_id: str) -> MemoryTransactionResult:
+        """Commit a prepared async transaction by id (idempotent)."""
+        return await asyncio.to_thread(self._tx().commit_txn, transaction_id)
+
+    async def cancel_transaction(self, transaction_id: str, reason: Optional[str] = None) -> MemoryTransactionResult:
+        """Cancel a PENDING async transaction that has not applied vector mutations."""
+        return await asyncio.to_thread(self._tx().cancel_txn, transaction_id, reason)
+
+    async def recover_transaction(self, transaction_id: str, max_retries: Optional[int] = None) -> MemoryTransactionResult:
+        """Replay one async transaction idempotently."""
+        return await asyncio.to_thread(self._tx().recover_txn, transaction_id, max_retries)
+
+    async def recover_pending_transactions(
+        self, *, pending_timeout: float = 0.0, max_retries: Optional[int] = None
+    ) -> Dict[str, str]:
+        """Sweep mature PENDING/COMMITTING journal rows (async)."""
+        return await asyncio.to_thread(
+            self._tx().recover_pending, pending_timeout=pending_timeout, max_retries=max_retries
+        )
+
+    async def get_transaction(self, transaction_id: str) -> MemoryTransactionResult:
+        """Fetch the current verdict for an async transaction id."""
+        return await asyncio.to_thread(self._tx().get_result, transaction_id)
+
+    async def list_transactions(self, status: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+        """List journal transactions (async)."""
+        return await asyncio.to_thread(self._tx().list_transactions, status, limit)
+
     async def get(self, memory_id):
         """
         Retrieve a memory by ID asynchronously.
@@ -2915,6 +3973,10 @@ class AsyncMemory(MemoryBase):
         capture_event("mem0.get", self, {"memory_id": memory_id, "sync_type": "async"})
         memory = await asyncio.to_thread(self.vector_store.get, vector_id=memory_id)
         if not memory:
+            await display_first_run_notice_async(self, "async", "get")
+            return None
+        if memory_id in await self._uncommitted_memory_ids_async():
+            logger.debug(f"Hiding uncommitted memory {memory_id} from async get()")
             await display_first_run_notice_async(self, "async", "get")
             return None
 
@@ -3035,6 +4097,9 @@ class AsyncMemory(MemoryBase):
                 actual_memories = memories_result
         else:
             actual_memories = memories_result
+
+        # Visibility gate: drop rows belonging to transactions that never APPLIED.
+        actual_memories = await self._filter_committed_vector_rows_async(actual_memories)
 
         promoted_payload_keys = [
             "user_id",
@@ -3367,12 +4432,16 @@ class AsyncMemory(MemoryBase):
             entity_boosts = await self._compute_entity_boosts_async(query_entities, filters)
 
         # Step 7: Build candidate set from semantic results
+        hidden_txn_ids = await self._uncommitted_memory_ids_async()
         candidates = []
         for mem in semantic_results:
             payload = mem.payload if hasattr(mem, 'payload') else {}
             if not show_expired and _payload_is_expired(payload):
                 continue
             mem_id = str(mem.id)
+            if mem_id in hidden_txn_ids:
+                logger.debug(f"Filtering uncommitted memory {mem_id} from async search")
+                continue
             candidates.append({
                 "id": mem_id,
                 "score": mem.score,
@@ -3686,24 +4755,34 @@ class AsyncMemory(MemoryBase):
         new_metadata["updated_at"] = new_metadata["created_at"]
         new_metadata["text_lemmatized"] = lemmatize_for_bm25(data)
 
-        await asyncio.to_thread(
-            self.vector_store.insert,
-            vectors=[embeddings],
-            ids=[memory_id],
-            payloads=[new_metadata],
+        coordinator = self._tx()
+        txn_result = await asyncio.to_thread(
+            coordinator.submit_mutation,
+            op="ADD",
+            memory_id=memory_id,
+            new_memory=data,
+            old_memory=None,
+            event="ADD",
+            payload=new_metadata,
+            embedding=embeddings,
+            history_kwargs={
+                "created_at": new_metadata.get("created_at"),
+                "updated_at": new_metadata.get("updated_at"),
+                "actor_id": new_metadata.get("actor_id"),
+                "role": new_metadata.get("role"),
+            },
+            scope_key=_build_session_scope(new_metadata),
+            scope={k: new_metadata.get(k) for k in ("user_id", "agent_id", "run_id") if new_metadata.get(k)},
         )
-
-        await asyncio.to_thread(
-            self.db.add_history,
-            memory_id,
-            None,
-            data,
-            "ADD",
-            created_at=new_metadata.get("created_at"),
-            updated_at=new_metadata.get("updated_at"),
-            actor_id=new_metadata.get("actor_id"),
-            role=new_metadata.get("role"),
-        )
+        if not txn_result.ok:
+            raise VectorStoreError(
+                txn_result.error or f"Failed to commit ADD for memory {memory_id}",
+                details={
+                    "transaction_id": txn_result.transaction_id,
+                    "memory_id": memory_id,
+                    "recoverable": txn_result.recoverable,
+                },
+            )
 
         return memory_id
 
@@ -3804,27 +4883,38 @@ class AsyncMemory(MemoryBase):
         else:
             embeddings = await asyncio.to_thread(self.embedding_model.embed, data, "update")
 
-        updated = await asyncio.to_thread(
-            self.vector_store.update,
-            vector_id=memory_id,
-            vector=embeddings,
+        coordinator = self._tx()
+        txn_result = await asyncio.to_thread(
+            coordinator.submit_mutation,
+            op="UPDATE",
+            memory_id=memory_id,
+            new_memory=data,
+            old_memory=prev_value,
+            event="UPDATE",
             payload=new_metadata,
+            embedding=embeddings,
+            history_kwargs={
+                "created_at": new_metadata["created_at"],
+                "updated_at": new_metadata["updated_at"],
+                "actor_id": new_metadata.get("actor_id"),
+                "role": new_metadata.get("role"),
+            },
+            scope_key=_build_session_scope(new_metadata),
+            scope={k: new_metadata.get(k) for k in ("user_id", "agent_id", "run_id") if new_metadata.get(k)},
         )
-        if updated is False:
-            raise ValueError(f"Memory with id {memory_id} not found. Please provide a valid 'memory_id'")
+        if not txn_result.ok:
+            message = txn_result.error or f"Failed to commit UPDATE for memory {memory_id}"
+            if "not found" in message.lower():
+                raise ValueError(f"Memory with id {memory_id} not found. Please provide a valid 'memory_id'")
+            raise VectorStoreError(
+                message,
+                details={
+                    "transaction_id": txn_result.transaction_id,
+                    "memory_id": memory_id,
+                    "recoverable": txn_result.recoverable,
+                },
+            )
         logger.info(f"Updating memory with ID {memory_id=} with {data=}")
-
-        await asyncio.to_thread(
-            self.db.add_history,
-            memory_id,
-            prev_value,
-            data,
-            "UPDATE",
-            created_at=new_metadata["created_at"],
-            updated_at=new_metadata["updated_at"],
-            actor_id=new_metadata.get("actor_id"),
-            role=new_metadata.get("role"),
-        )
 
         # Entity-store cleanup: strip this memory's id from old-text entities,
         # then re-extract entities from the new text and link them back.
@@ -3847,19 +4937,35 @@ class AsyncMemory(MemoryBase):
         payload = existing_memory.payload or {}
         session_filters = {k: payload[k] for k in ("user_id", "agent_id", "run_id") if payload.get(k)}
 
-        await asyncio.to_thread(self.vector_store.delete, vector_id=memory_id)
-        await asyncio.to_thread(
-            self.db.add_history,
-            memory_id,
-            prev_value,
-            None,
-            "DELETE",
-            created_at=created_at,
-            updated_at=updated_at,
-            actor_id=existing_memory.payload.get("actor_id"),
-            role=existing_memory.payload.get("role"),
-            is_deleted=1,
+        coordinator = self._tx()
+        txn_result = await asyncio.to_thread(
+            coordinator.submit_mutation,
+            op="DELETE",
+            memory_id=memory_id,
+            new_memory=None,
+            old_memory=prev_value,
+            event="DELETE",
+            payload=payload,
+            embedding=None,
+            history_kwargs={
+                "created_at": created_at,
+                "updated_at": updated_at,
+                "is_deleted": 1,
+                "actor_id": existing_memory.payload.get("actor_id"),
+                "role": existing_memory.payload.get("role"),
+            },
+            scope_key=_build_session_scope(session_filters),
+            scope=session_filters,
         )
+        if not txn_result.ok:
+            raise VectorStoreError(
+                txn_result.error or f"Failed to commit DELETE for memory {memory_id}",
+                details={
+                    "transaction_id": txn_result.transaction_id,
+                    "memory_id": memory_id,
+                    "recoverable": txn_result.recoverable,
+                },
+            )
 
         if not skip_entity_cleanup:
             await self._remove_memory_from_entity_store(memory_id, session_filters)
@@ -3895,6 +5001,9 @@ class AsyncMemory(MemoryBase):
             except Exception as e:
                 logger.warning(f"Failed to reset entity store: {e}")
             self._entity_store = None
+
+        # Point the transaction coordinator at the freshly created stores.
+        self.tx_coordinator.bind(self.db, self.vector_store)
 
         capture_event("mem0.reset", self, {"sync_type": "async"})
         await display_first_run_notice_async(self, "async", "reset")

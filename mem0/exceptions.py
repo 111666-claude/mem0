@@ -397,9 +397,30 @@ class DependencyError(MemoryError):
             suggestion="Please install the required dependencies: pip install kuzu"
         )
     """
-    def __init__(self, message: str, error_code: str = "DEPS_001", details: dict = None, 
-                 suggestion: str = "Please install the required dependencies", 
+    def __init__(self, message: str, error_code: str = "DEPS_001", details: dict = None,
+                 suggestion: str = "Please install the required dependencies",
                  debug_info: dict = None):
+        super().__init__(message, error_code, details, suggestion, debug_info)
+
+
+class MemoryTransactionError(MemoryError):
+    """Raised when a recoverable memory transaction cannot be completed or addressed.
+
+    Used for unknown transaction ids, invalid state transitions (for example
+    cancelling a transaction that already committed), and journal failures.
+    The transaction journal remains durable and recoverable; callers can use
+    ``Memory.recover_transaction`` / ``Memory.get_transaction`` instead of
+    treating this as data-loss condition.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        error_code: str = "TRANSACTION_001",
+        details: Optional[Dict[str, Any]] = None,
+        suggestion: Optional[str] = "Retry with the same idempotency key or call recover_transaction(txn_id).",
+        debug_info: Optional[Dict[str, Any]] = None,
+    ):
         super().__init__(message, error_code, details, suggestion, debug_info)
 
 
