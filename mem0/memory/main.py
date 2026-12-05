@@ -10,7 +10,7 @@ import uuid
 import warnings
 from copy import deepcopy
 from datetime import date, datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import ValidationError
 
@@ -160,6 +160,43 @@ def _strip_identity_keys(
         elif value != existing_payload.get(key):
             logger.warning(f"{context}: ignoring metadata['{key}'] - identity fields cannot be set through metadata")
     return clean
+
+
+def _search_response(
+    memories: List[Dict[str, Any]],
+    rerank_outcome: Optional[Any],
+    explain: bool,
+) -> Dict[str, Any]:
+    """Build the search response without changing its legacy shape.
+
+    ``results`` stays exactly what callers already receive. A rerank that
+    failed, was cancelled, or could only score part of the candidates
+    additionally reports itself under ``rerank``::
+
+        {"results": [...], "rerank": {"status": "success"|"failed"|"cancelled", ...}}
+
+    A cleanly successful rerank adds no metadata, matching the pre-contract
+    response. The hosted ``MemoryClient`` returns the same response from the
+    platform API, so the marker is only present when an OSS rerank actually
+    degraded.
+    """
+    if rerank_outcome is None:
+        return {"results": memories}
+    if rerank_outcome.succeeded and not rerank_outcome.degraded:
+        return {"results": memories}
+
+    marker: Dict[str, Any] = {
+        "status": rerank_outcome.status.value,
+        "degraded": rerank_outcome.degraded,
+    }
+    if not rerank_outcome.cancelled:
+        error = rerank_outcome.error
+        marker["error_type"] = type(error).__name__ if error is not None else None
+        marker["error"] = str(error) if error is not None else None
+    response: Dict[str, Any] = {"results": memories, "rerank": marker}
+    if explain:
+        response["rerank"]["succeeded"] = rerank_outcome.succeeded
+    return response
 
 
 def _reject_top_level_entity_params(kwargs: Dict[str, Any], method_name: str) -> None:
@@ -1401,6 +1438,7 @@ class Memory(MemoryBase):
         explain: bool = False,
         reference_date: Optional[Any] = None,
         show_expired: bool = False,
+        rerank_timeout: Optional[float] = None,
         **kwargs,
     ):
         """
@@ -1434,6 +1472,8 @@ class Memory(MemoryBase):
             explain (bool, optional): Whether to include score_details for each result. Defaults to False.
             reference_date (Any, optional): Platform-only temporal parameter. Not supported in OSS.
             show_expired (bool, optional): Include expired memories. Defaults to False.
+            rerank_timeout (float, optional): Seconds after which the rerank call is
+                cancelled. The retrieval results are returned with a cancelled status.
 
         Returns:
             dict: A dictionary containing the search results under a "results" key.
@@ -1511,10 +1551,16 @@ class Memory(MemoryBase):
         search_elapsed_seconds = time.perf_counter() - search_start
 
         # Apply reranking if enabled and reranker is available
+        rerank_outcome = None
         if rerank and self.reranker and original_memories:
             try:
-                reranked_memories = self.reranker.rerank(query, original_memories, limit)
-                original_memories = reranked_memories
+                rerank_outcome = self.reranker.rerank_with_outcome(
+                    query, original_memories, limit, timeout=rerank_timeout
+                )
+                # On failure/cancellation the outcome carries the retrieval
+                # results untouched, so a degraded rerank never changes top-k
+                # or ordering.
+                original_memories = rerank_outcome.documents
             except Exception as e:
                 logger.warning(f"Reranking failed, using original results: {e}")
 
@@ -1533,7 +1579,7 @@ class Memory(MemoryBase):
             )
         else:
             display_first_run_notice(self, "sync", "search")
-        return {"results": original_memories}
+        return _search_response(original_memories, rerank_outcome, explain)
 
     def _process_metadata_filters(self, metadata_filters: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -2180,6 +2226,12 @@ class Memory(MemoryBase):
         if hasattr(self, "db") and self.db is not None:
             self.db.close()
             self.db = None
+        reranker = getattr(self, "reranker", None)
+        if reranker is not None:
+            # Close provider clients/models so repeated construction does not
+            # accumulate them. Idempotent by contract.
+            reranker.close()
+            self.reranker = None
 
     def __enter__(self):
         return self
@@ -3084,6 +3136,7 @@ class AsyncMemory(MemoryBase):
         explain: bool = False,
         reference_date: Optional[Any] = None,
         show_expired: bool = False,
+        rerank_timeout: Optional[float] = None,
         **kwargs,
     ):
         """
@@ -3117,6 +3170,8 @@ class AsyncMemory(MemoryBase):
             explain (bool, optional): Whether to include score_details for each result. Defaults to False.
             reference_date (Any, optional): Platform-only temporal parameter. Not supported in OSS.
             show_expired (bool, optional): Include expired memories. Defaults to False.
+            rerank_timeout (float, optional): Seconds after which the rerank call is
+                cancelled. The retrieval results are returned with a cancelled status.
 
         Returns:
             dict: A dictionary containing the search results under a "results" key.
@@ -3198,13 +3253,21 @@ class AsyncMemory(MemoryBase):
         search_elapsed_seconds = time.perf_counter() - search_start
 
         # Apply reranking if enabled and reranker is available
+        rerank_outcome = None
         if rerank and self.reranker and original_memories:
             try:
                 # Run reranking in thread pool to avoid blocking async loop
-                reranked_memories = await asyncio.to_thread(
-                    self.reranker.rerank, query, original_memories, limit
+                rerank_outcome = await asyncio.to_thread(
+                    self.reranker.rerank_with_outcome,
+                    query,
+                    original_memories,
+                    limit,
+                    timeout=rerank_timeout,
                 )
-                original_memories = reranked_memories
+                # On failure/cancellation the outcome carries the retrieval
+                # results untouched, so a degraded rerank never changes top-k
+                # or ordering.
+                original_memories = rerank_outcome.documents
             except Exception as e:
                 logger.warning(f"Reranking failed, using original results: {e}")
 
@@ -3223,7 +3286,7 @@ class AsyncMemory(MemoryBase):
             )
         else:
             await display_first_run_notice_async(self, "async", "search")
-        return {"results": original_memories}
+        return _search_response(original_memories, rerank_outcome, explain)
 
     def _process_metadata_filters(self, metadata_filters: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -3904,6 +3967,10 @@ class AsyncMemory(MemoryBase):
         if hasattr(self, "db") and self.db is not None:
             self.db.close()
             self.db = None
+        reranker = getattr(self, "reranker", None)
+        if reranker is not None:
+            reranker.close()
+            self.reranker = None
 
     async def __aenter__(self):
         return self

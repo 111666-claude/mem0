@@ -1,10 +1,10 @@
 import logging
 import re
-from typing import Any, Dict, List, Union
+from typing import Dict, List, Optional, Union
 
 from mem0.configs.rerankers.base import BaseRerankerConfig
 from mem0.configs.rerankers.llm import LLMRerankerConfig
-from mem0.reranker.base import BaseReranker
+from mem0.reranker.base import BaseReranker, CancellationToken, RerankInterrupted
 from mem0.utils.factory import LlmFactory
 
 logger = logging.getLogger(__name__)
@@ -26,12 +26,12 @@ class LLMReranker(BaseReranker):
         elif isinstance(config, BaseRerankerConfig) and not isinstance(config, LLMRerankerConfig):
             # Convert BaseRerankerConfig to LLMRerankerConfig with defaults
             config = LLMRerankerConfig(
-                provider=getattr(config, 'provider', 'openai'),
-                model=getattr(config, 'model', 'gpt-5-mini'),
-                api_key=getattr(config, 'api_key', None),
-                top_k=getattr(config, 'top_k', None),
+                provider=getattr(config, "provider", "openai"),
+                model=getattr(config, "model", "gpt-5-mini"),
+                api_key=getattr(config, "api_key", None),
+                top_k=getattr(config, "top_k", None),
                 temperature=0.0,  # Default for reranking
-                max_tokens=100,   # Default for reranking
+                max_tokens=100,  # Default for reranking
             )
 
         self.config = config
@@ -60,11 +60,13 @@ class LLMReranker(BaseReranker):
 
         # Initialize LLM using the factory
         self.llm = LlmFactory.create(llm_provider, llm_config)
+        super().__init__()
 
         # Honor custom scoring_prompt from config if provided
-        custom_prompt = getattr(self.config, 'scoring_prompt', None)
+        custom_prompt = getattr(self.config, "scoring_prompt", None)
         if custom_prompt:
             import warnings
+
             warnings.warn(
                 "LLMRerankerConfig.scoring_prompt is deprecated and will be removed in a future version. "
                 "The prompt is now used as the system message.",
@@ -95,7 +97,7 @@ class LLMReranker(BaseReranker):
         """Extract numerical score from LLM response."""
         # Prefer a decimal, fall back to an integer, then clamp: out-of-range outputs
         # like "2.0"/"5" become 1.0 instead of being mis-parsed into a stray 0/1 digit.
-        matches = re.findall(r'-?\d+\.\d+', response_text) or re.findall(r'-?\d+', response_text)
+        matches = re.findall(r"-?\d+\.\d+", response_text) or re.findall(r"-?\d+", response_text)
 
         if matches:
             score = float(matches[0])
@@ -103,71 +105,48 @@ class LLMReranker(BaseReranker):
 
         # Fallback: return 0.5 if no valid score found
         return 0.5
-    
-    def rerank(self, query: str, documents: List[Dict[str, Any]], top_k: int = None) -> List[Dict[str, Any]]:
-        """
-        Rerank documents using LLM scoring.
-        
-        Args:
-            query: The search query
-            documents: List of documents to rerank
-            top_k: Number of top documents to return
-            
-        Returns:
-            List of reranked documents with rerank_score
-        """
-        if not documents:
-            return documents
-        
-        scored_docs = []
-        
-        for doc in documents:
-            # Extract text content
-            if 'memory' in doc:
-                doc_text = doc['memory']
-            elif 'text' in doc:
-                doc_text = doc['text']  
-            elif 'content' in doc:
-                doc_text = doc['content']
-            else:
-                doc_text = str(doc)
-            
-            try:
-                # Truncate inputs to prevent prompt flooding, then send as separate
-                # system/user messages so instructions cannot be overridden by user data.
-                safe_query = query[: self._MAX_INPUT_LEN]
-                safe_doc = doc_text[: self._MAX_INPUT_LEN]
-                user_message = f"Query: {safe_query}\n\nDocument: {safe_doc}"
 
+    def _score_documents(
+        self,
+        query: str,
+        documents: List[str],
+        cancel_token: Optional[CancellationToken] = None,
+    ) -> List[Optional[float]]:
+        """Score each document with one LLM call, checkpointing completed calls.
+
+        A per-document failure stops the loop: the documents already scored are
+        handed back via :class:`RerankInterrupted`, so a resumed run only pays
+        for the remaining ones and the whole result is not discarded.
+        """
+        scores: List[Optional[float]] = []
+        for doc_text in documents:
+            if cancel_token is not None:
+                cancel_token.check()
+            # Truncate inputs to prevent prompt flooding, then send as separate
+            # system/user messages so instructions cannot be overridden by user data.
+            safe_query = query[: self._MAX_INPUT_LEN]
+            safe_doc = doc_text[: self._MAX_INPUT_LEN]
+            user_message = f"Query: {safe_query}\n\nDocument: {safe_doc}"
+
+            try:
                 response = self.llm.generate_response(
                     messages=[
                         {"role": "system", "content": self._system_prompt},
                         {"role": "user", "content": user_message},
                     ]
                 )
-                
-                # Extract score from response
-                score = self._extract_score(response)
-                
-                # Create scored document
-                scored_doc = doc.copy()
-                scored_doc['rerank_score'] = score
-                scored_docs.append(scored_doc)
-
             except Exception as e:
-                # Fallback: assign neutral score if scoring fails
-                logger.warning("LLM reranking failed for a document, assigning neutral score: %s", e)
-                scored_doc = doc.copy()
-                scored_doc['rerank_score'] = 0.5
-                scored_docs.append(scored_doc)
-        
-        # Sort by relevance score in descending order
-        scored_docs.sort(key=lambda x: x['rerank_score'], reverse=True)
-        
-        # Apply top_k limit
-        if top_k:
-            scored_docs = scored_docs[:top_k]
-        elif self.config.top_k:
-            scored_docs = scored_docs[:self.config.top_k]
-            
-        return scored_docs
+                # Stop here so earlier scores are not thrown away, but report it
+                # as a failed rerank: the caller gets the retrieval results back.
+                raise RerankInterrupted(scores, error=e) from e
+            scores.append(self._extract_score(response))
+        return scores
+
+    def _close_resources(self) -> None:
+        # Provider LLMs own HTTP clients; release them if they expose a close
+        # hook so repeated reranker construction does not accumulate clients.
+        llm = getattr(self, "llm", None)
+        close = getattr(llm, "close", None)
+        if callable(close):
+            close()
+        self.llm = None

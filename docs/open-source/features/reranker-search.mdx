@@ -140,7 +140,7 @@ const memory = new Memory({
 | `llm_reranker` | `openai` / `gpt-5-mini` | `provider`, `model`, `apiKey`, `llm` (nested override), `topK` |
 
 <Note>
-  `rerank` is opt-in per search and a no-op when no `reranker` is configured. If the reranker call fails, Mem0 logs a warning and returns the original vector-ranked results.
+  `rerank` is opt-in per search and a no-op when no `reranker` is configured. If the reranker call fails, Mem0 logs a warning, returns the original vector-ranked results, and marks the response with `"rerank": {"status": "failed", "degraded": true}` (see [Handle failures gracefully](#handle-failures-gracefully)).
 </Note>
 
 ---
@@ -353,13 +353,34 @@ def smart_search(query, user_id, use_rerank=None):
 
 ### Handle failures gracefully
 
+Reranking never raises through `search()`. If the reranker fails, times out, or is cancelled, `results` keeps the vector-ranked documents in their original order (no `top_k` re-application, no reordering) and the response carries a status marker:
+
 ```python
-try:
-    results = m.search("test query", filters={"user_id": "alice"}, rerank=True)
-except Exception as exc:
-    print(f"Reranking failed: {exc}")
-    results = m.search("test query", filters={"user_id": "alice"}, rerank=False)
+results = m.search(
+    "test query",
+    filters={"user_id": "alice"},
+    rerank=True,
+    rerank_timeout=5.0,  # seconds; omit for provider-driven latency
+)
+
+if results.get("rerank", {}).get("status") in ("failed", "cancelled"):
+    print("Degraded to vector order:", results["rerank"])
 ```
+
+```python
+# A failed hosted call:
+{
+    "results": [...],  # unchanged retrieval results
+    "rerank": {
+        "status": "failed",
+        "degraded": True,
+        "error_type": "RuntimeError",
+        "error": "provider down",
+    },
+}
+```
+
+A successful rerank has no `rerank` key, so existing code that only reads `results` is unaffected. Every provider score is normalized to `0..1` before ordering, ties keep retrieval order, and duplicate candidates (same text or same memory id) are collapsed.
 
 <Warning>
   Always fall back to vector-only search: dropped queries introduce bigger accuracy issues than slightly less relevant ordering.

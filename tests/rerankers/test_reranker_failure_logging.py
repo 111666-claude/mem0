@@ -19,12 +19,16 @@ class TestRerankerFailureLogging:
         reranker = LLMReranker({"provider": "openai"})
         docs = [{"memory": "alpha"}, {"memory": "beta"}]
 
-        with caplog.at_level(logging.WARNING, logger="mem0.reranker.llm_reranker"):
-            result = reranker.rerank("q", docs)
+        with caplog.at_level(logging.WARNING):
+            outcome = reranker.rerank_with_outcome("q", docs)
 
-        # Graceful degradation preserved: every doc still comes back, scored neutral.
-        assert len(result) == 2
-        assert all(d["rerank_score"] == 0.5 for d in result)
+        # Graceful degradation preserved: every doc still comes back, in the
+        # original order, scored neutral.
+        assert [doc["memory"] for doc in outcome.documents] == ["alpha", "beta"]
+        assert all(d["rerank_score"] == 0.0 for d in outcome.documents)
+        assert outcome.status.value == "failed"
+        assert outcome.degraded is True
+        assert isinstance(outcome.error, RuntimeError)
 
         # The failure is no longer silent.
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]

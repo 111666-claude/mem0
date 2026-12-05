@@ -1,8 +1,20 @@
-"""
-Reranker implementations for mem0 search functionality.
-"""
+"""Reranker implementations for mem0 search functionality."""
 
-from .base import BaseReranker
+from .base import (
+    BaseReranker,
+    CancellationToken,
+    RerankCancelled,
+    RerankClosedError,
+    RerankInterrupted,
+    RerankOutcome,
+    RerankRequest,
+    RerankRun,
+    RerankScores,
+    RerankScoresMismatchError,
+    RerankStatus,
+    document_text,
+    normalize_rerank_scores,
+)
 from .cohere_reranker import CohereReranker
 from .huggingface_reranker import HuggingFaceReranker
 from .llm_reranker import LLMReranker
@@ -11,9 +23,21 @@ from .zero_entropy_reranker import ZeroEntropyReranker
 
 __all__ = [
     "BaseReranker",
+    "CancellationToken",
+    "RerankCancelled",
+    "RerankClosedError",
+    "RerankInterrupted",
+    "RerankOutcome",
+    "RerankRequest",
+    "RerankRun",
+    "RerankScores",
+    "RerankScoresMismatchError",
+    "RerankStatus",
     "CohereReranker",
     "HuggingFaceReranker",
     "LLMReranker",
     "SentenceTransformerReranker",
     "ZeroEntropyReranker",
+    "document_text",
+    "normalize_rerank_scores",
 ]

@@ -62,7 +62,16 @@ class TestHuggingFaceFallbackNoMutation:
 
 class TestSentenceTransformerFallbackNoMutation:
     def test_fallback_does_not_mutate_original_documents(self):
-        with patch("mem0.reranker.sentence_transformer_reranker.CrossEncoder") as mock_cross_encoder_cls:
+        with (
+            patch(
+                "mem0.reranker.sentence_transformer_reranker.CrossEncoder",
+                create=True,
+            ) as mock_cross_encoder_cls,
+            patch(
+                "mem0.reranker.sentence_transformer_reranker.SENTENCE_TRANSFORMERS_AVAILABLE",
+                True,
+            ),
+        ):
             mock_model = MagicMock()
             mock_model.predict.side_effect = RuntimeError("predict error")
             mock_cross_encoder_cls.return_value = mock_model

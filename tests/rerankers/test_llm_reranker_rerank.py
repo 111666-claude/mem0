@@ -109,15 +109,17 @@ class TestRerank:
         user_msg = mock_llm_instance.generate_response.call_args[1]["messages"][1]["content"]
         assert "some content" in user_msg
 
-    def test_fallback_score_on_llm_error(self, mock_llm):
+    def test_fallback_keeps_retrieval_results_on_llm_error(self, mock_llm):
         _, mock_llm_instance = mock_llm
         mock_llm_instance.generate_response.side_effect = RuntimeError("API error")
 
         reranker = LLMReranker({"provider": "openai"})
-        result = reranker.rerank("query", [{"memory": "doc"}])
+        docs = [{"memory": "alpha"}, {"memory": "beta"}]
+        result = reranker.rerank("query", docs)
 
-        assert len(result) == 1
-        assert result[0]["rerank_score"] == 0.5
+        # The retrieval results survive; neither is dropped or reordered.
+        assert [doc["memory"] for doc in result] == ["alpha", "beta"]
+        assert all(doc["rerank_score"] == 0.0 for doc in result)
 
     def test_custom_scoring_prompt(self, mock_llm):
         _, mock_llm_instance = mock_llm
