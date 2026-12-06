@@ -41,6 +41,7 @@ import {
   GetAllMemoryOptions,
   UpdateMemoryOptions,
   UpdateProjectOptions,
+  ScopedMemoryOptions,
 } from "./memory.types";
 import { parse_vision_messages } from "../utils/memory";
 import { HistoryManager } from "../storage/base";
@@ -175,6 +176,89 @@ function validateAndTrimEntityId(
     );
   }
   return trimmed;
+}
+
+/**
+ * Raised when an ID-based operation targets a memory outside the caller's
+ * identity scope. Kept as a distinct error type so callers can distinguish an
+ * authorization failure from "not found". The message never includes identity
+ * values, only the method and memory id.
+ */
+export class MemoryScopeError extends Error {
+  constructor(methodName: string, memoryId: string) {
+    super(
+      `${methodName}() denied: memory ${memoryId} is outside the caller's identity scope`,
+    );
+    this.name = "MemoryScopeError";
+  }
+}
+
+/**
+ * Identity scope captured once for a single Memory call. The scope is resolved
+ * from the call's filters at entry and never read from instance state, so one
+ * process can serve many users concurrently without a late extraction or
+ * search observing another request's user/agent/run filter.
+ */
+class CallScope {
+  readonly userId?: string;
+  readonly agentId?: string;
+  readonly runId?: string;
+  readonly provided: boolean;
+
+  private constructor(
+    userId: string | undefined,
+    agentId: string | undefined,
+    runId: string | undefined,
+    provided: boolean,
+  ) {
+    this.userId = userId;
+    this.agentId = agentId;
+    this.runId = runId;
+    this.provided = provided;
+  }
+
+  static fromFilters(filters?: SearchFilters | null): CallScope {
+    if (!filters) return new CallScope(undefined, undefined, undefined, false);
+    const userId = validateAndTrimEntityId(filters.user_id, "user_id");
+    const agentId = validateAndTrimEntityId(filters.agent_id, "agent_id");
+    const runId = validateAndTrimEntityId(filters.run_id, "run_id");
+    const provided =
+      userId !== undefined || agentId !== undefined || runId !== undefined;
+    return new CallScope(userId, agentId, runId, provided);
+  }
+
+  /** Reject when a caller supplied identity keys but none survived validation. */
+  requireIdentity(methodName: string): void {
+    if (this.provided && !this.userId && !this.agentId && !this.runId) {
+      throw new Error(
+        `filters for ${methodName}() must contain at least one non-empty of: user_id, agent_id, run_id.`,
+      );
+    }
+  }
+
+  /**
+   * Verify a stored record's identity matches the caller's scope. Only keys the
+   * caller supplied are compared, keeping the multi-agent case working.
+   */
+  verifyPayload(
+    payload: Record<string, any> | undefined,
+    methodName: string,
+    memoryId: string,
+  ): void {
+    const expected: Array<
+      ["user_id" | "agent_id" | "run_id", string | undefined]
+    > = [
+      ["user_id", this.userId],
+      ["agent_id", this.agentId],
+      ["run_id", this.runId],
+    ];
+    for (const [key, value] of expected) {
+      if (value === undefined) continue;
+      if ((payload ?? {})[key] !== value) {
+        throw new MemoryScopeError(methodName, memoryId);
+      }
+    }
+  }
 }
 
 /**
@@ -1070,10 +1154,16 @@ export class Memory {
     const allIds = records.map((r) => r.memoryId);
     const allPayloads = records.map((r) => r.payload);
 
+    // Only records confirmed stored make it into history, entity links, and the
+    // returned results — a record the store rejected must never be reported as
+    // a successful ADD, and must not receive a history/entity half-update.
+    let persistedRecords: typeof records;
     try {
       await this.vectorStore.insert(allVectors, allIds, allPayloads);
+      persistedRecords = records;
     } catch {
-      // Fallback: insert one by one
+      // Fallback: insert one by one, tracking what actually landed.
+      persistedRecords = [];
       for (let i = 0; i < allIds.length; i++) {
         try {
           await this.vectorStore.insert(
@@ -1081,14 +1171,31 @@ export class Memory {
             [allIds[i]],
             [allPayloads[i]],
           );
+          persistedRecords.push(records[i]);
         } catch (e) {
           console.error(`Failed to insert memory ${allIds[i]}: ${e}`);
         }
       }
     }
 
+    if (persistedRecords.length === 0) {
+      // Nothing was stored; save the messages like the empty-extraction path.
+      if (typeof this.db.saveMessages === "function") {
+        try {
+          await this.db.saveMessages(
+            messages.map((m) => ({
+              role: m.role,
+              content: m.content as string,
+            })),
+            sessionScope,
+          );
+        } catch {}
+      }
+      return [];
+    }
+
     // Batch history
-    const historyRecords = records.map((r) => ({
+    const historyRecords = persistedRecords.map((r) => ({
       memoryId: r.memoryId,
       previousValue: null as string | null,
       newValue: r.text as string | null,
@@ -1135,7 +1242,7 @@ export class Memory {
 
     // Phase 7: Batch entity linking
     try {
-      const allTexts = records.map((r) => r.text);
+      const allTexts = persistedRecords.map((r) => r.text);
       const allEntities = extractEntitiesBatch(allTexts);
 
       // 7a: Global dedup — collect unique entities across all memories
@@ -1143,8 +1250,8 @@ export class Memory {
         string,
         { entityType: string; entityText: string; memoryIds: Set<string> }
       > = {};
-      for (let idx = 0; idx < records.length; idx++) {
-        const memoryId = records[idx].memoryId;
+      for (let idx = 0; idx < persistedRecords.length; idx++) {
+        const memoryId = persistedRecords[idx].memoryId;
         const entities = idx < allEntities.length ? allEntities[idx] : [];
         for (const entity of entities) {
           const key = entity.text.trim().toLowerCase();
@@ -1282,20 +1389,27 @@ export class Memory {
       } catch {}
     }
 
-    return records.map((r) => ({
+    return persistedRecords.map((r) => ({
       id: r.memoryId,
       memory: r.text,
       metadata: { event: "ADD" },
     }));
   }
 
-  async get(memoryId: string): Promise<MemoryItem | null> {
+  async get(
+    memoryId: string,
+    options: ScopedMemoryOptions = {},
+  ): Promise<MemoryItem | null> {
+    const scope = CallScope.fromFilters(options.filters);
+    scope.requireIdentity("get");
     await this._ensureInitialized();
     const memory = await this.vectorStore.get(memoryId);
     if (!memory) {
       await this._displayFirstRunNotice("get");
       return null;
     }
+
+    scope.verifyPayload(memory.payload, "get", memoryId);
 
     const filters = {
       ...(memory.payload.user_id && { user_id: memory.payload.user_id }),
@@ -1654,11 +1768,13 @@ export class Memory {
     memoryId: string,
     config: string | UpdateMemoryOptions,
   ): Promise<{ message: string }> {
-    await this._ensureInitialized();
-    await this._captureEvent("update", { memory_id: memoryId });
-
     const options: UpdateMemoryOptions =
       typeof config === "string" ? { text: config } : config;
+    const scope = CallScope.fromFilters(options.filters);
+    scope.requireIdentity("update");
+
+    await this._ensureInitialized();
+    await this._captureEvent("update", { memory_id: memoryId });
 
     const { data, metadata, expirationDate } = options;
     let text = options.text;
@@ -1692,16 +1808,27 @@ export class Memory {
       existingEmbeddings[text] = await this.embedder.embed(text, "update");
     }
 
-    await this.updateMemory(memoryId, text, existingEmbeddings, updateMetadata);
+    await this.updateMemory(
+      memoryId,
+      text,
+      existingEmbeddings,
+      updateMetadata,
+      scope,
+    );
     const result = { message: "Memory updated successfully!" };
     await this._displayFirstRunNotice("update");
     return result;
   }
 
-  async delete(memoryId: string): Promise<{ message: string }> {
+  async delete(
+    memoryId: string,
+    options: ScopedMemoryOptions = {},
+  ): Promise<{ message: string }> {
+    const scope = CallScope.fromFilters(options.filters);
+    scope.requireIdentity("delete");
     await this._ensureInitialized();
     await this._captureEvent("delete", { memory_id: memoryId });
-    await this.deleteMemory(memoryId);
+    await this.deleteMemory(memoryId, scope);
     const result = { message: "Memory deleted successfully!" };
     const deleteCount = getDecayUsageDeleteCountAfterSuccess();
     if (isDecayUsageDeleteEligible(deleteCount)) {
@@ -1782,8 +1909,20 @@ export class Memory {
     return result;
   }
 
-  async history(memoryId: string): Promise<any[]> {
+  async history(
+    memoryId: string,
+    options: ScopedMemoryOptions = {},
+  ): Promise<any[]> {
+    const scope = CallScope.fromFilters(options.filters);
+    scope.requireIdentity("history");
     await this._ensureInitialized();
+    if (scope.provided) {
+      const memory = await this.vectorStore.get(memoryId);
+      if (!memory) {
+        throw new Error(`Memory with ID ${memoryId} not found`);
+      }
+      scope.verifyPayload(memory.payload, "history", memoryId);
+    }
     const result = await this.db.getHistory(memoryId);
     await this._displayFirstRunNotice("history");
     return result;
@@ -1955,10 +2094,14 @@ export class Memory {
     data: string | undefined,
     existingEmbeddings: Record<string, number[]>,
     metadata: Record<string, any> = {},
+    scope?: CallScope,
   ): Promise<string> {
     const existingMemory = await this.vectorStore.get(memoryId);
     if (!existingMemory) {
       throw new Error(`Memory with ID ${memoryId} not found`);
+    }
+    if (scope?.provided) {
+      scope.verifyPayload(existingMemory.payload, "update", memoryId);
     }
 
     const prevValue = existingMemory.payload.data;
@@ -2023,10 +2166,16 @@ export class Memory {
     return memoryId;
   }
 
-  private async deleteMemory(memoryId: string): Promise<string> {
+  private async deleteMemory(
+    memoryId: string,
+    scope?: CallScope,
+  ): Promise<string> {
     const existingMemory = await this.vectorStore.get(memoryId);
     if (!existingMemory) {
       throw new Error(`Memory with ID ${memoryId} not found`);
+    }
+    if (scope?.provided) {
+      scope.verifyPayload(existingMemory.payload, "delete", memoryId);
     }
 
     const prevValue = existingMemory.payload.data;

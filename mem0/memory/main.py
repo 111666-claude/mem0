@@ -9,6 +9,7 @@ import time
 import uuid
 import warnings
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -456,6 +457,81 @@ logger = logging.getLogger(__name__)
 
 _UNSET = object()
 _PROJECT_UPDATE_UNSUPPORTED_ERROR = "Project updates are not supported by the OSS Memory SDK."
+
+
+@dataclass(frozen=True)
+class CallScope:
+    """Identity scope captured once for a single memory client call.
+
+    A call's scope is resolved from its arguments at entry and never read from
+    instance or global state, so one process can serve many users concurrently
+    without an async extraction or a late search ever observing another
+    request's user/agent/run filter. The object is immutable; every downstream
+    read, write, and delete receives the same frozen identity.
+
+    ``provided`` records whether the caller actually supplied a scope. When it
+    did not, the call stays on the legacy single-user path (no ownership
+    check); when it did, an identity key must survive validation or the call is
+    rejected, and every ID-based operation must verify the same identity
+    against the stored payload.
+    """
+
+    user_id: Optional[str] = None
+    agent_id: Optional[str] = None
+    run_id: Optional[str] = None
+    provided: bool = False
+
+    @classmethod
+    def from_filters(cls, filters: Optional[Dict[str, Any]]) -> "CallScope":
+        """Capture a scope from a filters dict (search/get_all/delete_all form).
+
+        The input is only read, never mutated; entity IDs are validated and
+        trimmed through the same single helper as add().
+        """
+        if not filters:
+            return cls()
+        raw = {k: filters.get(k) for k in ("user_id", "agent_id", "run_id") if filters.get(k) is not None}
+        if not raw:
+            return cls()
+        return cls(
+            user_id=_validate_and_trim_entity_id(raw.get("user_id"), "user_id"),
+            agent_id=_validate_and_trim_entity_id(raw.get("agent_id"), "agent_id"),
+            run_id=_validate_and_trim_entity_id(raw.get("run_id"), "run_id"),
+            provided=True,
+        )
+
+    def require_identity(self, method_name: str) -> None:
+        """Reject a call whose caller supplied an identity object that validated to empty."""
+        if self.provided and not (self.user_id or self.agent_id or self.run_id):
+            raise Mem0ValidationError(
+                message="At least one of 'user_id', 'agent_id', or 'run_id' must be provided.",
+                error_code="VALIDATION_001",
+                details={"method": method_name},
+                suggestion="Provide at least one non-empty identifier to scope the memory operation.",
+            )
+
+    def verify_payload(self, payload: Optional[Dict[str, Any]], method_name: str, memory_id: str) -> None:
+        """Verify a stored record's identity matches this call before an ID-based op.
+
+        Only identity keys the caller actually supplied are compared, which keeps
+        the multi-agent case (e.g. ``user_id`` + ``agent_id``) working: a caller
+        scoping on just the user still matches that user's agent memories, while
+        a different user/agent/run is rejected. No identity value is included in
+        the error.
+        """
+        payload = payload or {}
+        expected = (
+            ("user_id", self.user_id),
+            ("agent_id", self.agent_id),
+            ("run_id", self.run_id),
+        )
+        for key, expected_value in expected:
+            if expected_value is None:
+                continue
+            if payload.get(key) != expected_value:
+                raise PermissionError(
+                    f"{method_name}() denied: memory {memory_id} is outside the caller's identity scope"
+                )
 
 
 class _OSSProject:
@@ -1219,21 +1295,29 @@ class Memory(MemoryBase):
         )
         return returned_memories
 
-    def get(self, memory_id):
+    def get(self, memory_id, *, filters: Optional[Dict[str, Any]] = None):
         """
         Retrieve a memory by ID.
 
         Args:
             memory_id (str): ID of the memory to retrieve.
+            filters (dict, optional): Identity scope of the caller
+                (``user_id``/``agent_id``/``run_id``). When supplied, the stored
+                memory's scope must match every given key or ``PermissionError`` is
+                raised. Omitted to preserve the single-user/legacy path.
 
         Returns:
             dict: Retrieved memory.
         """
+        scope = CallScope.from_filters(filters)
+        scope.require_identity("get")
         capture_event("mem0.get", self, {"memory_id": memory_id, "sync_type": "sync"})
         memory = self.vector_store.get(vector_id=memory_id)
         if not memory:
             display_first_run_notice(self, "sync", "get")
             return None
+
+        scope.verify_payload(getattr(memory, "payload", None), "get", memory_id)
 
         promoted_payload_keys = [
             "user_id",
@@ -1833,6 +1917,7 @@ class Memory(MemoryBase):
         metadata: Optional[Dict[str, Any]] = None,
         expiration_date: Any = _UNSET,
         data: Optional[str] = None,
+        filters: Optional[Dict[str, Any]] = None,
     ):
         """
         Update a memory by ID.
@@ -1846,6 +1931,10 @@ class Memory(MemoryBase):
             expiration_date (Any, optional): Date in YYYY-MM-DD format, or None to clear it.
             data (str, optional): Deprecated alias for ``text``. Will be removed in the next
                 major release; use ``text`` instead.
+            filters (dict, optional): Identity scope of the caller
+                (``user_id``/``agent_id``/``run_id``). When supplied, the stored memory's
+                scope must match every given key or ``PermissionError`` is raised. Omitted
+                to preserve the single-user/legacy path.
 
         Returns:
             dict: Success message indicating the memory was updated.
@@ -1854,6 +1943,8 @@ class Memory(MemoryBase):
             >>> m.update(memory_id="mem_123", text="Likes to play tennis on weekends")
             {'message': 'Memory updated successfully!'}
         """
+        scope = CallScope.from_filters(filters)
+        scope.require_identity("update")
         capture_event("mem0.update", self, {"memory_id": memory_id, "sync_type": "sync"})
 
         if data is not None:
@@ -1876,23 +1967,35 @@ class Memory(MemoryBase):
         if text is not None:
             existing_embeddings[text] = self.embedding_model.embed(text, "update")
 
-        self._update_memory(memory_id, text, existing_embeddings, update_metadata)
+        # Only thread the scope through when the caller supplied one, so the
+        # legacy single-user internal call signature stays unchanged.
+        if scope.provided:
+            self._update_memory(memory_id, text, existing_embeddings, update_metadata, scope=scope)
+        else:
+            self._update_memory(memory_id, text, existing_embeddings, update_metadata)
         display_first_run_notice(self, "sync", "update")
         return {"message": "Memory updated successfully!"}
 
-    def delete(self, memory_id):
+    def delete(self, memory_id, *, filters: Optional[Dict[str, Any]] = None):
         """
         Delete a memory by ID.
 
         Args:
             memory_id (str): ID of the memory to delete.
+            filters (dict, optional): Identity scope of the caller
+                (``user_id``/``agent_id``/``run_id``). When supplied, the stored memory's
+                scope must match every given key or ``PermissionError`` is raised. Omitted
+                to preserve the single-user/legacy path.
         """
+        scope = CallScope.from_filters(filters)
+        scope.require_identity("delete")
         capture_event("mem0.delete", self, {"memory_id": memory_id, "sync_type": "sync"})
 
         existing_memory = self.vector_store.get(vector_id=memory_id)
         if existing_memory is None:
             raise ValueError(f"Memory with id {memory_id} not found")
 
+        scope.verify_payload(getattr(existing_memory, "payload", None), "delete", memory_id)
         self._delete_memory(memory_id, existing_memory)
         decay_usage_notice = detect_decay_usage_from_delete()
         if decay_usage_notice:
@@ -1957,17 +2060,28 @@ class Memory(MemoryBase):
             display_first_run_notice(self, "sync", "delete_all")
         return {"message": "Memories deleted successfully!"}
 
-    def history(self, memory_id):
+    def history(self, memory_id, *, filters: Optional[Dict[str, Any]] = None):
         """
         Get the history of changes for a memory by ID.
 
         Args:
             memory_id (str): ID of the memory to get history for.
+            filters (dict, optional): Identity scope of the caller
+                (``user_id``/``agent_id``/``run_id``). When supplied, the stored memory's
+                scope must match every given key or ``PermissionError`` is raised. Omitted
+                to preserve the single-user/legacy path.
 
         Returns:
             list: List of changes for the memory.
         """
+        scope = CallScope.from_filters(filters)
+        scope.require_identity("history")
         capture_event("mem0.history", self, {"memory_id": memory_id, "sync_type": "sync"})
+        if scope.provided:
+            memory = self.vector_store.get(vector_id=memory_id)
+            if memory is None:
+                raise ValueError(f"Memory with id {memory_id} not found")
+            scope.verify_payload(getattr(memory, "payload", None), "history", memory_id)
         history = self.db.get_history(memory_id)
         display_first_run_notice(self, "sync", "history")
         return history
@@ -2049,7 +2163,7 @@ class Memory(MemoryBase):
 
         return result
 
-    def _update_memory(self, memory_id, data, existing_embeddings, metadata=None):
+    def _update_memory(self, memory_id, data, existing_embeddings, metadata=None, scope: Optional[CallScope] = None):
         logger.info(f"Updating memory with {data=}")
 
         try:
@@ -2061,6 +2175,9 @@ class Memory(MemoryBase):
 
         if existing_memory is None:
             raise ValueError(f"Memory with id {memory_id} not found. Please provide a valid 'memory_id'")
+
+        if scope is not None and scope.provided:
+            scope.verify_payload(getattr(existing_memory, "payload", None), "update", memory_id)
 
         prev_value = existing_memory.payload.get("data")
         if data is None:
@@ -2585,8 +2702,14 @@ class AsyncMemory(MemoryBase):
                     per_msg_meta["actor_id"] = actor_name
 
                 msg_content = message_dict["content"]
-                msg_embeddings = await asyncio.to_thread(self.embedding_model.embed, msg_content, "add")
-                mem_id = await self._create_memory(msg_content, {msg_content: msg_embeddings}, per_msg_meta)
+                try:
+                    msg_embeddings = await asyncio.to_thread(self.embedding_model.embed, msg_content, "add")
+                    mem_id = await self._create_memory(msg_content, {msg_content: msg_embeddings}, per_msg_meta)
+                except asyncio.CancelledError:
+                    # A late cancel must not surface this message as an ADD and
+                    # must not leave its vector behind; _create_memory already
+                    # rolls back anything it inserted.
+                    raise
 
                 returned_memories.append(
                     {
@@ -2732,7 +2855,9 @@ class AsyncMemory(MemoryBase):
 
         # Only records confirmed to be stored make it into history, entity
         # links, and the returned results — a record the store rejected must
-        # never be reported back as a successful ADD.
+        # never be reported back as a successful ADD. On cancellation the
+        # worker thread may still have committed vectors, so every candidate id
+        # is rolled back below (delete is idempotent for ids that never landed).
         persisted_records = []
         try:
             await asyncio.to_thread(
@@ -2742,6 +2867,10 @@ class AsyncMemory(MemoryBase):
                 payloads=all_payloads,
             )
             persisted_records = records
+        except asyncio.CancelledError:
+            for rec in records:
+                await self._rollback_inserted_memory(rec[0])
+            raise
         except Exception:
             for rec in records:
                 try:
@@ -2749,6 +2878,11 @@ class AsyncMemory(MemoryBase):
                         self.vector_store.insert, vectors=[rec[2]], ids=[rec[0]], payloads=[rec[3]]
                     )
                     persisted_records.append(rec)
+                except asyncio.CancelledError:
+                    # Some per-item inserts above may already have committed.
+                    for candidate in records:
+                        await self._rollback_inserted_memory(candidate[0])
+                    raise
                 except Exception as e:
                     logger.error(f"Failed to insert memory {rec[0]} (async): {e}")
 
@@ -2887,7 +3021,12 @@ class AsyncMemory(MemoryBase):
             logger.warning(f"Batch entity linking failed (async): {e}")
 
         # Phase 8: Save messages + return
-        await asyncio.to_thread(self.db.save_messages, messages, session_scope)
+        try:
+            await asyncio.to_thread(self.db.save_messages, messages, session_scope)
+        except asyncio.CancelledError:
+            for rec in persisted_records:
+                await self._rollback_inserted_memory(rec[0])
+            raise
 
         returned_memories = [
             {"id": r[0], "memory": r[1], "event": "ADD"}
@@ -2902,21 +3041,29 @@ class AsyncMemory(MemoryBase):
         )
         return returned_memories
 
-    async def get(self, memory_id):
+    async def get(self, memory_id, *, filters: Optional[Dict[str, Any]] = None):
         """
         Retrieve a memory by ID asynchronously.
 
         Args:
             memory_id (str): ID of the memory to retrieve.
+            filters (dict, optional): Identity scope of the caller
+                (``user_id``/``agent_id``/``run_id``). When supplied, the stored memory's
+                scope must match every given key or ``PermissionError`` is raised. Omitted
+                to preserve the single-user/legacy path.
 
         Returns:
             dict: Retrieved memory.
         """
+        scope = CallScope.from_filters(filters)
+        scope.require_identity("get")
         capture_event("mem0.get", self, {"memory_id": memory_id, "sync_type": "async"})
         memory = await asyncio.to_thread(self.vector_store.get, vector_id=memory_id)
         if not memory:
             await display_first_run_notice_async(self, "async", "get")
             return None
+
+        scope.verify_payload(getattr(memory, "payload", None), "get", memory_id)
 
         promoted_payload_keys = [
             "user_id",
@@ -3513,6 +3660,7 @@ class AsyncMemory(MemoryBase):
         metadata: Optional[Dict[str, Any]] = None,
         expiration_date: Any = _UNSET,
         data: Optional[str] = None,
+        filters: Optional[Dict[str, Any]] = None,
     ):
         """
         Update a memory by ID asynchronously.
@@ -3526,6 +3674,10 @@ class AsyncMemory(MemoryBase):
             expiration_date (Any, optional): Date in YYYY-MM-DD format, or None to clear it.
             data (str, optional): Deprecated alias for ``text``. Will be removed in the next
                 major release; use ``text`` instead.
+            filters (dict, optional): Identity scope of the caller
+                (``user_id``/``agent_id``/``run_id``). When supplied, the stored memory's
+                scope must match every given key or ``PermissionError`` is raised. Omitted
+                to preserve the single-user/legacy path.
 
         Returns:
             dict: Success message indicating the memory was updated.
@@ -3534,6 +3686,8 @@ class AsyncMemory(MemoryBase):
             >>> await m.update(memory_id="mem_123", text="Likes to play tennis on weekends")
             {'message': 'Memory updated successfully!'}
         """
+        scope = CallScope.from_filters(filters)
+        scope.require_identity("update")
         capture_event("mem0.update", self, {"memory_id": memory_id, "sync_type": "async"})
 
         if data is not None:
@@ -3557,23 +3711,35 @@ class AsyncMemory(MemoryBase):
             embeddings = await asyncio.to_thread(self.embedding_model.embed, text, "update")
             existing_embeddings[text] = embeddings
 
-        await self._update_memory(memory_id, text, existing_embeddings, update_metadata)
+        # Only thread the scope through when the caller supplied one, so the
+        # legacy single-user internal call signature stays unchanged.
+        if scope.provided:
+            await self._update_memory(memory_id, text, existing_embeddings, update_metadata, scope=scope)
+        else:
+            await self._update_memory(memory_id, text, existing_embeddings, update_metadata)
         await display_first_run_notice_async(self, "async", "update")
         return {"message": "Memory updated successfully!"}
 
-    async def delete(self, memory_id):
+    async def delete(self, memory_id, *, filters: Optional[Dict[str, Any]] = None):
         """
         Delete a memory by ID asynchronously.
 
         Args:
             memory_id (str): ID of the memory to delete.
+            filters (dict, optional): Identity scope of the caller
+                (``user_id``/``agent_id``/``run_id``). When supplied, the stored memory's
+                scope must match every given key or ``PermissionError`` is raised. Omitted
+                to preserve the single-user/legacy path.
         """
+        scope = CallScope.from_filters(filters)
+        scope.require_identity("delete")
         capture_event("mem0.delete", self, {"memory_id": memory_id, "sync_type": "async"})
 
         existing_memory = await asyncio.to_thread(self.vector_store.get, vector_id=memory_id)
         if existing_memory is None:
             raise ValueError(f"Memory with id {memory_id} not found")
 
+        scope.verify_payload(getattr(existing_memory, "payload", None), "delete", memory_id)
         await self._delete_memory(memory_id, existing_memory)
         decay_usage_notice = detect_decay_usage_from_delete()
         if decay_usage_notice:
@@ -3655,20 +3821,45 @@ class AsyncMemory(MemoryBase):
             await display_first_run_notice_async(self, "async", "delete_all")
         return {"message": "Memories deleted successfully!"}
 
-    async def history(self, memory_id):
+    async def history(self, memory_id, *, filters: Optional[Dict[str, Any]] = None):
         """
         Get the history of changes for a memory by ID asynchronously.
 
         Args:
             memory_id (str): ID of the memory to get history for.
+            filters (dict, optional): Identity scope of the caller
+                (``user_id``/``agent_id``/``run_id``). When supplied, the stored memory's
+                scope must match every given key or ``PermissionError`` is raised. Omitted
+                to preserve the single-user/legacy path.
 
         Returns:
             list: List of changes for the memory.
         """
+        scope = CallScope.from_filters(filters)
+        scope.require_identity("history")
         capture_event("mem0.history", self, {"memory_id": memory_id, "sync_type": "async"})
+        if scope.provided:
+            memory = await asyncio.to_thread(self.vector_store.get, vector_id=memory_id)
+            if memory is None:
+                raise ValueError(f"Memory with id {memory_id} not found")
+            scope.verify_payload(getattr(memory, "payload", None), "history", memory_id)
         history = await asyncio.to_thread(self.db.get_history, memory_id)
         await display_first_run_notice_async(self, "async", "history")
         return history
+
+    async def _rollback_inserted_memory(self, memory_id: str) -> None:
+        """Best-effort removal of a vector written by a cancelled add.
+
+        When the awaiting coroutine is cancelled after a vector-store insert but
+        before the pipeline finishes, the worker thread still completes the
+        insert. This rolls that record back so a cancellation never leaves an
+        orphaned vector (no history row, no entity links) behind. Failures are
+        logged, never raised — the caller is already receiving CancelledError.
+        """
+        try:
+            await asyncio.to_thread(self.vector_store.delete, vector_id=memory_id)
+        except Exception as e:
+            logger.warning(f"Cancellation rollback failed for memory {memory_id}: {e}")
 
     async def _create_memory(self, data, existing_embeddings, metadata=None):
         logger.debug(f"Creating memory with {data=}")
@@ -3693,17 +3884,23 @@ class AsyncMemory(MemoryBase):
             payloads=[new_metadata],
         )
 
-        await asyncio.to_thread(
-            self.db.add_history,
-            memory_id,
-            None,
-            data,
-            "ADD",
-            created_at=new_metadata.get("created_at"),
-            updated_at=new_metadata.get("updated_at"),
-            actor_id=new_metadata.get("actor_id"),
-            role=new_metadata.get("role"),
-        )
+        try:
+            await asyncio.to_thread(
+                self.db.add_history,
+                memory_id,
+                None,
+                data,
+                "ADD",
+                created_at=new_metadata.get("created_at"),
+                updated_at=new_metadata.get("updated_at"),
+                actor_id=new_metadata.get("actor_id"),
+                role=new_metadata.get("role"),
+            )
+        except asyncio.CancelledError:
+            # The insert already landed in the worker; undo it so the cancelled
+            # add leaves no half-written record, then propagate the cancellation.
+            await self._rollback_inserted_memory(memory_id)
+            raise
 
         return memory_id
 
@@ -3769,7 +3966,7 @@ class AsyncMemory(MemoryBase):
 
         return result
 
-    async def _update_memory(self, memory_id, data, existing_embeddings, metadata=None):
+    async def _update_memory(self, memory_id, data, existing_embeddings, metadata=None, scope: Optional[CallScope] = None):
         logger.info(f"Updating memory with {data=}")
 
         try:
@@ -3781,6 +3978,9 @@ class AsyncMemory(MemoryBase):
 
         if existing_memory is None:
             raise ValueError(f"Memory with id {memory_id} not found. Please provide a valid 'memory_id'")
+
+        if scope is not None and scope.provided:
+            scope.verify_payload(getattr(existing_memory, "payload", None), "update", memory_id)
 
         prev_value = existing_memory.payload.get("data")
         if data is None:

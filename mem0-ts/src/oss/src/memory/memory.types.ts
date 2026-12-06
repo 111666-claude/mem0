@@ -28,6 +28,20 @@ export interface UpdateMemoryOptions {
   metadata?: Record<string, any>;
   /** Date (YYYY-MM-DD) after which the memory expires, or `null` to clear it. */
   expirationDate?: string | null;
+  /**
+   * Identity scope of the caller (`user_id`/`agent_id`/`run_id`). When
+   * supplied, the stored memory must match every given key or the operation is
+   * rejected with a permission error. Omit for the single-user/legacy path.
+   */
+  filters?: SearchFilters;
+}
+
+/**
+ * Options for an ID-based read/delete that may be scoped to an identity.
+ * Omitting `filters` preserves the legacy single-user behaviour.
+ */
+export interface ScopedMemoryOptions {
+  filters?: SearchFilters;
 }
 
 export interface SearchMemoryOptions {
