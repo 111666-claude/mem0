@@ -19,6 +19,10 @@ class RequestLogItem(BaseModel):
     status_code: int
     latency_ms: float
     auth_type: str
+    api_key_id: uuid.UUID | None = None
+    key_fingerprint: str | None = None
+    project_id: uuid.UUID | None = None
+    degraded: bool = False
     created_at: datetime
 
     model_config = {"from_attributes": True}

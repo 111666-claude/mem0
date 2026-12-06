@@ -2,11 +2,12 @@ from collections import defaultdict
 from datetime import datetime
 from typing import Any, Literal, Optional
 
-from auth import require_admin, verify_auth
+from auth import require_admin, require_scope
 from errors import upstream_error
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from schemas import MessageResponse
+from scopes import SCOPE_ENTITIES_DELETE, SCOPE_ENTITIES_READ
 from server_state import get_memory_instance
 
 router = APIRouter(prefix="/entities", tags=["entities"])
@@ -41,7 +42,7 @@ def _parse_timestamp(value: Any) -> Optional[datetime]:
 
 
 @router.get("", response_model=list[Entity])
-def list_entities(_auth=Depends(verify_auth)):
+def list_entities(_auth=Depends(require_scope(SCOPE_ENTITIES_READ))):
     buckets: dict[tuple[EntityType, str], dict[str, Any]] = defaultdict(
         lambda: {"total_memories": 0, "created_at": None, "updated_at": None}
     )
@@ -68,7 +69,12 @@ def list_entities(_auth=Depends(verify_auth)):
 
 
 @router.delete("/{entity_type}/{entity_id}", response_model=MessageResponse)
-def delete_entity(entity_type: EntityType, entity_id: str, _auth=Depends(require_admin)):
+def delete_entity(
+    entity_type: EntityType,
+    entity_id: str,
+    _auth=Depends(require_admin),
+    _scope=Depends(require_scope(SCOPE_ENTITIES_DELETE)),
+):
     try:
         get_memory_instance().delete_all(**{TYPE_TO_FIELD[entity_type]: entity_id})
     except Exception:

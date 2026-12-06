@@ -5,7 +5,15 @@ import time
 from typing import Any, Dict, List, Optional
 
 import telemetry
-from auth import ADMIN_API_KEY, AUTH_DISABLED, JWT_SECRET, require_admin, verify_auth
+from auth import (
+    ADMIN_API_KEY,
+    AUTH_DISABLED,
+    JWT_SECRET,
+    principal_for_request,
+    require_admin,
+    require_scope,
+    verify_auth,
+)
 from db import SessionLocal
 from dotenv import load_dotenv
 from errors import (
@@ -22,11 +30,22 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from models import RequestLog, User
 from pydantic import BaseModel, Field
 from rate_limit import limiter
+from redaction import install_log_redaction
 from routers import api_keys as api_keys_router
 from routers import auth as auth_router
 from routers import entities as entities_router
+from routers import migration as migration_router
+from routers import projects as projects_router
 from routers import requests as requests_router
 from schemas import MessageResponse
+from scopes import (
+    SCOPE_ADMIN,
+    SCOPE_CONFIG_READ,
+    SCOPE_MEMORIES_DELETE,
+    SCOPE_MEMORIES_READ,
+    SCOPE_MEMORIES_WRITE,
+    SCOPE_SEARCH_EXECUTE,
+)
 from server_state import (
     get_current_config,
     get_memory_instance,
@@ -44,6 +63,7 @@ load_dotenv()
 
 install_request_id_logging()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - [%(request_id)s] %(message)s")
+install_log_redaction()
 
 MIN_KEY_LENGTH = 16
 SENSITIVE_CONFIG_KEYS = {
@@ -148,8 +168,13 @@ app = FastAPI(
     description=(
         "A REST API for managing and searching memories for your AI Agents and Apps.\n\n"
         "## Authentication\n"
-        "Supports Bearer JWT tokens, per-user API keys via `X-API-Key` header, "
-        "or the legacy `ADMIN_API_KEY` environment variable. Set `AUTH_DISABLED=true` for local development only."
+        "Supports Bearer JWT tokens, project- and scope-managed API keys via "
+        "`X-API-Key` (`m0pk_` keys), legacy per-user `m0sk_` keys (bounded "
+        "compatibility grant during the migration window), or the legacy "
+        "`ADMIN_API_KEY` environment variable. Set `AUTH_DISABLED=true` for local "
+        "development only. Every request runs key parsing, project binding and "
+        "scope checking as one authentication decision; request logs record only "
+        "the key id and a SHA-256 fingerprint, never the plaintext key."
     ),
     version="1.0.0",
     redirect_slashes=False,
@@ -168,8 +193,17 @@ app.add_middleware(
 
 app.include_router(auth_router.router)
 app.include_router(api_keys_router.router)
+app.include_router(projects_router.router)
+app.include_router(migration_router.router)
 app.include_router(entities_router.router)
 app.include_router(requests_router.router)
+
+
+@app.get("/api/health", summary="Public health check", tags=["health"])
+def public_health():
+    """Unauthenticated liveness probe. Always returns the same shape; it is
+    excluded from request-log persistence (see SKIPPED_REQUEST_LOG_PATHS)."""
+    return {"status": "ok"}
 
 
 class Message(BaseModel):
@@ -268,25 +302,47 @@ def _should_log_request(request: Request) -> bool:
     return not path.startswith(SKIPPED_REQUEST_LOG_PREFIXES)
 
 
-def _persist_request_log(method: str, path: str, status_code: int, latency_ms: float, auth_type: str) -> None:
+def _persist_request_log(
+    method: str,
+    path: str,
+    status_code: int,
+    latency_ms: float,
+    auth_type: str,
+    identity: Optional[Dict[str, Any]] = None,
+) -> None:
     session = SessionLocal()
 
     try:
-        session.add(
-            RequestLog(
-                method=method,
-                path=path,
-                status_code=status_code,
-                latency_ms=latency_ms,
-                auth_type=auth_type,
-            )
+        log_row = RequestLog(
+            method=method,
+            path=path,
+            status_code=status_code,
+            latency_ms=latency_ms,
+            auth_type=auth_type,
         )
+        # Only irreversible identifiers are ever persisted: the key row UUID,
+        # its SHA-256 fingerprint, the project binding and the degraded flag.
+        # The plaintext key is never part of the log row.
+        if identity:
+            for column in ("api_key_id", "key_fingerprint", "project_id", "degraded"):
+                if column in identity and identity[column] is not None:
+                    setattr(log_row, column, identity[column])
+        session.add(log_row)
         session.commit()
     except Exception:
         session.rollback()
         logging.exception("Failed to persist request log")
     finally:
         session.close()
+
+
+def _identity_from_state(request: Request) -> Dict[str, Any]:
+    return {
+        "api_key_id": getattr(request.state, "api_key_id", None),
+        "key_fingerprint": getattr(request.state, "key_fingerprint", None),
+        "project_id": getattr(request.state, "project_id", None),
+        "degraded": bool(getattr(request.state, "auth_degraded", False)),
+    }
 
 
 @app.middleware("http")
@@ -301,6 +357,12 @@ async def log_requests(request: Request, call_next):
         response = await call_next(request)
         status_code = response.status_code
         response.headers["X-Request-ID"] = rid
+        # Explicit, observable degradation/rotation signals for clients and
+        # operators (no credential material in headers).
+        if getattr(request.state, "auth_degraded", False):
+            response.headers["X-Auth-Compatibility"] = "degraded"
+        if getattr(request.state, "rotation_grace", False):
+            response.headers["X-Auth-Rotation-Grace"] = "true"
         return response
     except Exception:
         status_code = 500
@@ -316,16 +378,17 @@ async def log_requests(request: Request, call_next):
                 status_code,
                 round((time.perf_counter() - start) * 1000, 2),
                 getattr(request.state, "auth_type", "none"),
+                _identity_from_state(request),
             )
 
 
 @app.get("/configure", summary="Get current Mem0 configuration")
-def get_config(_auth=Depends(verify_auth)):
+def get_config(_auth=Depends(require_scope(SCOPE_CONFIG_READ))):
     return _redact_config(get_current_config())
 
 
 @app.get("/configure/providers", summary="List bundled LLM and embedder providers")
-def list_bundled_providers(_auth=Depends(verify_auth)):
+def list_bundled_providers(_auth=Depends(require_scope(SCOPE_CONFIG_READ))):
     return {"llm": list(BUNDLED_LLM_PROVIDERS), "embedder": list(BUNDLED_EMBEDDER_PROVIDERS)}
 
 
@@ -338,7 +401,7 @@ def set_config(config: Dict[str, Any], _auth=Depends(require_admin)):
 
 
 @app.post("/generate-instructions", summary="Generate custom instructions from a use case")
-def generate_instructions(req: GenerateInstructionsRequest, _auth=Depends(verify_auth)):
+def generate_instructions(req: GenerateInstructionsRequest, _auth=Depends(require_scope(SCOPE_MEMORIES_WRITE))):
     """Generate custom instructions and a contextual test message tailored to a use case."""
     try:
         llm = get_memory_instance().llm
@@ -365,7 +428,7 @@ def generate_instructions(req: GenerateInstructionsRequest, _auth=Depends(verify
 
 
 @app.post("/memories", summary="Create memories")
-def add_memory(memory_create: MemoryCreate, _auth=Depends(verify_auth)):
+def add_memory(memory_create: MemoryCreate, _auth=Depends(require_scope(SCOPE_MEMORIES_WRITE))):
     """Store new memories."""
     if not any([memory_create.user_id, memory_create.agent_id, memory_create.run_id]):
         raise HTTPException(status_code=400, detail="At least one identifier (user_id, agent_id, run_id) is required.")
@@ -417,12 +480,17 @@ def get_all_memories(
     top_k: Optional[int] = Query(None, ge=0, le=ALL_MEMORIES_LIMIT),
     show_expired: bool = Query(False),
     _auth=Depends(verify_auth),
+    _scope=Depends(require_scope(SCOPE_MEMORIES_READ)),
 ):
     """Retrieve stored memories. Lists all memories when no identifier is provided (admin only)."""
     try:
         if not any([user_id, run_id, agent_id]):
-            auth_type = getattr(request.state, "auth_type", "none")
-            if _auth is not None and _auth.role != "admin" and auth_type not in {"admin_api_key", "disabled"}:
+            principal = principal_for_request(request, _auth)
+            # Unfiltered listing is a global/admin capability: wildcard
+            # principals (admin JWT, ADMIN_API_KEY, AUTH_DISABLED) or a key
+            # explicitly granted the admin scope may use it. A narrowly scoped
+            # project key (even one owned by an admin user) is rejected here.
+            if not principal.is_wildcard and not principal.has_scope(SCOPE_ADMIN):
                 raise HTTPException(status_code=403, detail="Admin role required to list all memories.")
             # Admin all-memory listing is intentionally raw; scoped get_all below applies expiry visibility.
             return _list_all_memories(limit=top_k if top_k is not None else ALL_MEMORIES_LIMIT)
@@ -441,7 +509,7 @@ def get_all_memories(
 
 
 @app.get("/memories/{memory_id}", summary="Get a memory")
-def get_memory(memory_id: str, _auth=Depends(verify_auth)):
+def get_memory(memory_id: str, _auth=Depends(require_scope(SCOPE_MEMORIES_READ))):
     """Retrieve a specific memory by ID."""
     try:
         return get_memory_instance().get(memory_id)
@@ -450,7 +518,7 @@ def get_memory(memory_id: str, _auth=Depends(verify_auth)):
 
 
 @app.post("/search", summary="Search memories")
-def search_memories(search_req: SearchRequest, _auth=Depends(verify_auth)):
+def search_memories(search_req: SearchRequest, _auth=Depends(require_scope(SCOPE_SEARCH_EXECUTE))):
     """Search for memories based on a query."""
     try:
         filters = search_req.filters or {}
@@ -485,7 +553,7 @@ def search_memories(search_req: SearchRequest, _auth=Depends(verify_auth)):
 
 
 @app.put("/memories/{memory_id}", summary="Update a memory")
-def update_memory(memory_id: str, updated_memory: MemoryUpdate, _auth=Depends(verify_auth)):
+def update_memory(memory_id: str, updated_memory: MemoryUpdate, _auth=Depends(require_scope(SCOPE_MEMORIES_WRITE))):
     """Update an existing memory."""
     try:
         fields_set = getattr(updated_memory, "model_fields_set", getattr(updated_memory, "__fields_set__", set()))
@@ -504,7 +572,7 @@ def update_memory(memory_id: str, updated_memory: MemoryUpdate, _auth=Depends(ve
 
 
 @app.get("/memories/{memory_id}/history", summary="Get memory history")
-def memory_history(memory_id: str, _auth=Depends(verify_auth)):
+def memory_history(memory_id: str, _auth=Depends(require_scope(SCOPE_MEMORIES_READ))):
     """Retrieve memory history."""
     try:
         return get_memory_instance().history(memory_id=memory_id)
@@ -513,7 +581,7 @@ def memory_history(memory_id: str, _auth=Depends(verify_auth)):
 
 
 @app.delete("/memories/{memory_id}", summary="Delete a memory", response_model=MessageResponse)
-def delete_memory(memory_id: str, _auth=Depends(verify_auth)):
+def delete_memory(memory_id: str, _auth=Depends(require_scope(SCOPE_MEMORIES_DELETE))):
     """Delete a specific memory by ID."""
     try:
         get_memory_instance().delete(memory_id=memory_id)
@@ -530,6 +598,7 @@ def delete_all_memories(
     run_id: Optional[str] = None,
     agent_id: Optional[str] = None,
     _auth=Depends(require_admin),
+    _scope=Depends(require_scope(SCOPE_MEMORIES_DELETE)),
 ):
     """Delete all memories for a given identifier. Requires admin role."""
     if not any([user_id, run_id, agent_id]):

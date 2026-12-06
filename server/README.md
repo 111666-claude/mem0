@@ -77,6 +77,78 @@ Then open `http://localhost:3000` and complete the setup wizard.
 - Auth is enabled by default.
 - `AUTH_DISABLED=true` exists for local development only and should not be used in production.
 
+## API keys: projects, scopes and migration
+
+API keys are managed per **project** with an explicit set of **scopes** (for
+example `memories:read`, `memories:write`, `memories:delete`,
+`search:execute`, `config:read`, `api-keys:manage`). The authentication
+pipeline performs key parsing, project binding and the scope check as one
+decision; a request identity is published only for a currently valid key.
+
+- New project keys use the `m0pk_` prefix and are created with
+  `POST /api-keys` with `project_id` and `scopes` (see `POST /projects`).
+- Legacy per-user keys use the `m0sk_` prefix and keep working unchanged until
+  the migration runs.
+- The optional `ADMIN_API_KEY` environment variable remains a wildcard operator
+  escape hatch (bootstrap and recovery); dashboard admin JWTs hold the
+  wildcard scope.
+
+### Auth modes (runtime-switchable, no restart)
+
+The pipeline mode is stored in the `settings` table under
+`api_key_auth_mode` and read on every request:
+
+| Mode | Behavior |
+|------|----------|
+| `legacy` (default) | Pre-migration behavior: `m0sk_` keys resolve to their owner user and authorization is role-based. This is the rollback target. |
+| `compatibility` | Unified pipeline. `m0pk_` keys and migrated keys use their project/scopes; unmigrated `m0sk_` keys get the bounded `LEGACY_COMPAT_SCOPES` agent grant and responses carry `X-Auth-Compatibility: degraded`. |
+| `enforced` | Only project-bound keys with explicit scopes are accepted; unmigrated legacy keys and unknown key versions are rejected with a clear 401. |
+
+### Migrating existing keys
+
+The migration validates every legacy key (owner must exist, key version must be
+known), binds convertible keys to a per-owner `Legacy API keys` project with
+the bounded agent scope bundle, and commits the data conversion together with
+the mode switch. Keys that cannot be safely converted are reported as
+`degraded` (with a reason) rather than guessed.
+
+```bash
+# Preview (no writes):
+docker compose exec -T mem0 python scripts/migrate_api_keys.py --dry-run
+
+# Convert and switch to compatibility mode:
+docker compose exec -T mem0 python scripts/migrate_api_keys.py
+
+# Convert and require project/scoped keys:
+docker compose exec -T mem0 python scripts/migrate_api_keys.py --target-mode enforced
+
+# Roll back to legacy behavior immediately (no restart/redeploy):
+docker compose exec -T mem0 python scripts/migrate_api_keys.py --rollback
+```
+
+The same operations are available to admins over HTTP:
+`GET /migration/status`, `POST /migration/run`
+(`{"dry_run": true, "target_mode": "compatibility"}`),
+`POST /migration/rollback`, and `PUT /migration/mode`.
+
+### Rotation
+
+`POST /api-keys/{id}/rotate` issues a new `m0pk_` successor and arms the old
+key with a short grace window (`grace_seconds`, default
+`KEY_ROTATION_GRACE_SECONDS=300`). During the window the old key is authorized
+with the **successor's** project and scopes, so rotation can never widen
+permissions; after the window (or `grace_seconds: 0`) the old key is rejected.
+During grace the response carries `X-Auth-Rotation-Grace: true`.
+
+### Audit logs and secrets
+
+`request_logs` records only irreversible identifiers: the key row UUID
+(`api_key_id`), the SHA-256 fingerprint of the presented credential
+(`key_fingerprint`), the project id and a `degraded` flag. The plaintext key is
+never persisted or logged; a log filter scrubs `m0sk_`/`m0pk_` keys, Bearer
+tokens and credential-shaped fields from log output. The public
+`GET /api/health` probe is unauthenticated and excluded from request logging.
+
 ## Forgotten password
 
 Reset an admin password from the host while the stack is running:
