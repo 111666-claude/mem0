@@ -1,0 +1,140 @@
+---
+title: "Vector Store Capability Probing and Configuration Switching"
+sidebarTitle: "Capability Switching"
+description: "Probe vector-store capabilities (filters, batch update, embedding dimensions) at selection time, gate switches on explicit gaps, degrade only to declared-equivalent backends, and switch idempotently with success/failed/cancelled terminal states."
+---
+
+When you switch the vector store behind a `Memory` instance, a provider may not support every operation your workload needs — metadata filters, batch updates, or an explicit embedding dimension. Without a pre-flight check those gaps surface as runtime errors, and a naive switch can silently land on a different backend.
+
+`mem0.vector_stores.switching` moves the decision to selection time. It is an opt-in layer on top of `VectorStoreFactory`; the existing `Memory(config=...)` path, factory error messages, and `Memory.close()` semantics are unchanged.
+
+## Capabilities
+
+Three canonical capability keys are declared per provider in a `CapabilityRegistry`:
+
+- `filters` — metadata filtering on search/list (the `user_id` / `agent_id` / `run_id` scoping Mem0 always uses).
+- `batch_update` — updating multiple records or operations in one batch.
+- `embedding_dimensions` — accepting an explicit dimension when the collection/index is created.
+
+The built-in registry reflects the Mem0 wrapper surface. For the three local stores:
+
+| Provider | filters | batch update | explicit dimensions | Declared equivalence group |
+|----------|---------|--------------|---------------------|----------------------------|
+| Qdrant | yes | yes (`batch_update_points`) | yes (`embedding_model_dims`) | `local-embedded` |
+| Chroma | yes (where clauses) | no (single-id `update`) | no (dimension inferred from vectors) | `local-embedded` |
+| FAISS | yes (in-process payload filter) | no (single-id rebuild) | yes (`embedding_model_dims`) | `local-embedded` |
+
+Other providers carry their own profiles; `redis`/`valkey` share the `redis-compatible` group and `elasticsearch`/`opensearch` share `search-engine`. Register custom profiles and equivalence edges for test doubles or self-hosted forks.
+
+## Probe before you switch
+
+```python
+from mem0.vector_stores.switching import (
+    CapabilityRegistry,
+    FEATURE_BATCH_UPDATE,
+    FEATURE_EMBEDDING_DIMENSIONS,
+    FEATURE_FILTERS,
+)
+
+registry = CapabilityRegistry()
+report = registry.assess(
+    "chroma",
+    [FEATURE_FILTERS, FEATURE_BATCH_UPDATE, FEATURE_EMBEDDING_DIMENSIONS],
+)
+print(report.satisfied)          # False
+print(report.missing_features)    # ['batch_update', 'embedding_dimensions']
+for gap in report.missing:
+    print(gap.provider, gap.feature, gap.message)
+```
+
+Every missing item is returned as a structured `MissingCapability` rather than raised deep inside a query.
+
+## Switch with an explicit terminal outcome
+
+`VectorStoreSwitcher.switch` always returns a `SwitchOutcome` whose `status` is one of `success`, `failed`, or `cancelled`. State changes only on success.
+
+```python
+from mem0.vector_stores.switching import VectorStoreSwitcher
+
+switcher = VectorStoreSwitcher()
+
+outcome = switcher.switch(
+    {
+        "version": 2,
+        "provider": "qdrant",
+        "config": {
+            "collection_name": "mem0",
+            "path": "/tmp/qdrant",
+            "embedding_model_dims": 1536,
+        },
+        "required_features": ["filters", "batch_update", "embedding_dimensions"],
+    }
+)
+
+assert outcome.status == "success"
+assert outcome.generation == 1
+store = switcher.create_store()  # a brand-new Qdrant instance for new consumers
+```
+
+A v2 request whose provider lacks a required feature fails with `status="failed"` and the explicit `missing` list unless a **declared-equivalent** backend satisfies every requirement:
+
+```python
+outcome = switcher.switch(
+    {
+        "version": 2,
+        "provider": "chroma",
+        "config": {"collection_name": "mem0", "path": "/tmp/chroma"},
+        "required_features": ["filters", "batch_update", "embedding_dimensions"],
+    }
+)
+# Chroma lacks batch_update and explicit dimensions; the declared-equivalent
+# Qdrant profile satisfies all three, so the switch degrades explicitly:
+assert outcome.degraded is True
+assert outcome.requested_provider == "chroma"
+assert outcome.effective_provider == "qdrant"
+assert [m.feature for m in outcome.missing] == ["batch_update", "embedding_dimensions"]
+```
+
+If no declared-equivalent candidate covers the requirements, the switch fails and never substitutes an unrelated backend. Pass `raise_on_terminal=True` to raise the typed error instead of receiving the outcome.
+
+## Idempotency and instance isolation
+
+Selecting the same normalized configuration again (key order and feature order do not matter) returns `idempotent=True`, keeps the same generation, and performs no probe or factory call:
+
+```python
+again = switcher.switch(same_payload)
+assert again.idempotent is True
+assert again.generation == outcome.generation
+```
+
+A switch updates the active selection/generation only. Store instances already created by running `Memory` objects keep their provider, client, and connections; only stores created afterwards via `switcher.create_store()` or a new `Memory` use the new selection. The switcher never caches store instances and starts no threads or background tasks. Temporary probe stores created with `live_probe=True` are closed in a `finally` block, and `SwitcherStats` exposes open/closed probe counts so repeated runs can be checked for leaks.
+
+## Cancellation
+
+Pass a `CancellationToken` (or a plain `threading.Event`) and call `cancel()` from any thread. The switcher checks the token at every stage boundary; a cancelled attempt returns `status="cancelled"` without changing the active selection:
+
+```python
+from mem0.vector_stores.switching import CancellationToken
+
+token = CancellationToken()
+token.cancel()  # or: token = CancellationToken.pre_cancelled()
+outcome = switcher.switch(payload, cancel_token=token)
+assert outcome.status == "cancelled"
+```
+
+## Migration window: versions, coexistence, rollback
+
+Switch payloads carry a schema `version`:
+
+- A payload **without `version`** is the legacy v1 client shape (`{"provider": ..., "config": ...}`). It is accepted on the legacy direct-factory path — the same behaviour as `VectorStoreFactory.create` today — with an explicit warning that the v2 gate is bypassed. Upstream `VectorStoreConfig` and `MemoryConfig` objects are also accepted and treated as v1.
+- Explicit `"version": 2` opts into capability probing and declared-equivalence degradation. `"v2"` / `"2"` strings are accepted.
+- An unknown version (for example `99`) enters **explicit degradation** to the legacy path by default (`version_degraded=True` plus a warning). Set `unknown_version_policy="reject"` to receive a `failed` outcome with `UnsupportedSwitchConfigVersion` instead.
+- `switcher.rollback()` restores the previous committed selection; rolling back to a v1 configuration restores the original direct-factory behaviour, and re-selecting that configuration is idempotent.
+
+## Compatibility
+
+The plain local paths for Chroma, FAISS, and Qdrant keep working through the unchanged factory and provider modules. The dedicated test suite `tests/vector_stores/test_vector_store_switching.py` covers the three terminal states, the gate and equivalence rules, idempotency, cancellation, repeated-run resource accounting, version coexistence/rollback, and real local Chroma/FAISS/Qdrant round trips. Run it with:
+
+```bash
+pytest tests/vector_stores/test_vector_store_switching.py -v
+```

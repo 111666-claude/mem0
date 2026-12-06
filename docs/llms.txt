@@ -499,6 +499,7 @@ Everything below is OSS-only provider configuration. Skip this entire section wh
 ### Vector Databases [OSS]
 - [Vector Database Overview](https://docs.mem0.ai/components/vectordbs/overview) [OSS]: Use when choosing a vector store.
 - [Vector Database Configuration](https://docs.mem0.ai/components/vectordbs/config) [OSS]: Use for the `vector_store` config schema.
+- [Vector Store Capability Switching](https://docs.mem0.ai/components/vectordbs/capability-switching) [OSS]: Probe filters/batch-update/embedding-dimensions at selection time, gate switches on explicit gaps, and degrade only to declared-equivalent backends with success/failed/cancelled outcomes.
 - [Qdrant](https://docs.mem0.ai/components/vectordbs/dbs/qdrant) [OSS]: Use as the default self-hosted vector store (best-tested).
 - [Chroma](https://docs.mem0.ai/components/vectordbs/dbs/chroma) [OSS]: Use when the user wants a lightweight embedded store.
 - [PGVector](https://docs.mem0.ai/components/vectordbs/dbs/pgvector) [OSS]: Use when Postgres is already in the stack.
